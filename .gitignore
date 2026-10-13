@@ -1,0 +1,8 @@
+*.db
+*.db-wal
+*.db-shm
+/collector/collector
+
+# Python
+.venv/
+__pycache__/
