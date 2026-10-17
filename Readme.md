@@ -23,7 +23,7 @@ can read while the collector keeps writing.
 | Retention cleanup | Done |
 | kmsg (kernel ring buffer) collection | Planned |
 | Service-status polling | Planned |
-| systemd unit for the collector | Planned |
+| systemd unit for the collector | Done |
 | Python MCP server | Planned |
 
 See [`collector/README.md`](collector/README.md) for collector internals.
@@ -76,7 +76,46 @@ sudo usermod -aG systemd-journal "$USER"
 The collector stops cleanly on `Ctrl+C` / `SIGTERM`. After a restart it picks
 up where it left off, without skipping or duplicating entries.
 
-### 3. Set up the Python environment (for the MCP server)
+Running it this way ties it to your terminal: closing the terminal stops it.
+For normal use, run it as a background service instead (next step).
+
+### 3. Run as a background service
+
+`collector/vanguard-collector.service` is a systemd **user** unit. It runs the
+collector with no terminal attached, restarts it if it crashes, and starts it
+automatically. It doesn't need root.
+
+```sh
+cd collector
+go build -o ~/.local/bin/vanguard-collector ./cmd/collector
+mkdir -p ~/.config/systemd/user
+cp vanguard-collector.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now vanguard-collector
+```
+
+To keep it running when you're logged out, and start it at boot before anyone
+logs in, turn on lingering for your user (once):
+
+```sh
+loginctl enable-linger "$USER"
+```
+
+The service stores its database at `~/.local/state/vanguard/sentinel.db`.
+
+| Task | Command |
+|---|---|
+| Check it's running | `systemctl --user status vanguard-collector` |
+| See its own log output | `journalctl --user -u vanguard-collector -f` |
+| Stop / start / restart | `systemctl --user stop\|start\|restart vanguard-collector` |
+| Disable autostart | `systemctl --user disable --now vanguard-collector` |
+| Deploy a new build | rerun the `go build` line above, then `systemctl --user restart vanguard-collector` |
+
+To change retention or other flags, edit `ExecStart=` in
+`~/.config/systemd/user/vanguard-collector.service`, then run
+`systemctl --user daemon-reload` and restart.
+
+### 4. Set up the Python environment (for the MCP server)
 
 ```sh
 python3 -m venv .venv

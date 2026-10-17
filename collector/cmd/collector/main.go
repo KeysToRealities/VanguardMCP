@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -24,6 +25,19 @@ func main() {
 	retention := flag.Duration("retention", 7*24*time.Hour, "how long to keep log rows before cleanup deletes them")
 	cleanupInterval := flag.Duration("cleanup-interval", 1*time.Hour, "how often to sweep for expired rows")
 	flag.Parse()
+
+	// Reject non-positive durations before touching the database: a zero or
+	// negative retention puts the cleanup cutoff at or after now, which would
+	// delete every stored row, and a non-positive interval makes the cleanup
+	// ticker panic. Exit status 2 matches the flag package's own usage errors.
+	if *retention <= 0 {
+		fmt.Fprintf(os.Stderr, "invalid -retention %v: must be greater than 0 (e.g. 168h)\n", *retention)
+		os.Exit(2)
+	}
+	if *cleanupInterval <= 0 {
+		fmt.Fprintf(os.Stderr, "invalid -cleanup-interval %v: must be greater than 0 (e.g. 1h)\n", *cleanupInterval)
+		os.Exit(2)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

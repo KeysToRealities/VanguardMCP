@@ -19,7 +19,9 @@ SQLite database that Stage 3 (the Python MCP server) reads.
   write lock long enough to stall an insert or a reader.
 - **journald streaming** (`internal/journald`) — shells out to
   `journalctl -o json --follow` (no cgo/libsystemd binding needed), parses
-  timestamp/priority/unit/message, and persists a resume cursor in SQLite so a
+  timestamp/priority/unit/message (user services are recorded under their own
+  unit name, and invalid UTF-8 is kept with `�` in place of the bad bytes
+  rather than dropped), and persists a resume cursor in SQLite so a
   restart neither replays nor drops entries. Entries are written in batches
   (every 256 entries or 1s, whichever comes first), each committed in one
   transaction together with its cursor.
@@ -46,6 +48,5 @@ Stops cleanly on `SIGINT`/`SIGTERM`.
 - kmsg (kernel ring buffer) collection — tagged `source = "kmsg"` in the
   same table, no schema change needed.
 - Systemd unit/service-status polling for `get_service_status`.
-- Running as an actual systemd unit instead of a foreground/background process.
 - Dedup/fingerprinting of repeated events.
 - The MCP server itself (Python), which reads this database read-only.

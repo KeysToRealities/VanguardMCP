@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -24,16 +25,48 @@ type Entry struct {
 	Cursor   string // opaque resume position; persist and pass back into Stream after a restart
 }
 
-// rawEntry mirrors journalctl -o json field names. Every journald field is a
-// byte array that may not be valid text, so json emits it as a string when it
-// decodes as UTF-8 and as a byte array otherwise — hence MESSAGE being `any`.
+// rawEntry mirrors journalctl -o json field names.
 type rawEntry struct {
-	Cursor            string `json:"__CURSOR"`
-	RealtimeTimestamp string `json:"__REALTIME_TIMESTAMP"`
-	Priority          string `json:"PRIORITY"`
-	Message           any    `json:"MESSAGE"`
-	SyslogIdentifier  string `json:"SYSLOG_IDENTIFIER"`
-	Unit              string `json:"_SYSTEMD_UNIT"`
+	Cursor            field `json:"__CURSOR"`
+	RealtimeTimestamp field `json:"__REALTIME_TIMESTAMP"`
+	Priority          field `json:"PRIORITY"`
+	Message           field `json:"MESSAGE"`
+	SyslogIdentifier  field `json:"SYSLOG_IDENTIFIER"`
+	Unit              field `json:"_SYSTEMD_UNIT"`
+	UserUnit          field `json:"_SYSTEMD_USER_UNIT"`
+}
+
+// field decodes one journald field. Journald fields are byte strings, and
+// journalctl -o json writes each one in whichever form fits: a JSON string
+// when it is valid UTF-8, an array of byte values when it isn't, an array of
+// either when the field occurs more than once in the entry, or null when it's
+// too large to output. Decoding every field through this type means an odd
+// form never fails the whole entry; the text is kept, with invalid bytes
+// replaced by U+FFFD so a program's garbled output is still recorded.
+type field string
+
+func (f *field) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		*f = field(s)
+		return nil
+	}
+	// Strings were handled above, so this only matches the byte-array form
+	// (a JSON string here would otherwise be read as base64).
+	var raw []byte
+	if err := json.Unmarshal(data, &raw); err != nil {
+		// Repeated field: keep the first value, in whichever form it came.
+		var multi []json.RawMessage
+		if err := json.Unmarshal(data, &multi); err != nil || len(multi) == 0 {
+			*f = "" // null, or a shape journalctl doesn't produce
+			return nil
+		}
+		return f.UnmarshalJSON(multi[0])
+	}
+	text := strings.ToValidUTF8(string(raw), "\uFFFD")
+	// NUL is valid UTF-8 but truncates text in many SQLite clients.
+	*f = field(strings.ReplaceAll(text, "\x00", "\uFFFD"))
+	return nil
 }
 
 // Stream follows the journal from afterCursor (empty = start at the current
@@ -91,29 +124,32 @@ func Stream(ctx context.Context, afterCursor string, fn func(Entry) error) error
 }
 
 func normalize(raw rawEntry) (Entry, bool) {
-	micros, err := strconv.ParseInt(raw.RealtimeTimestamp, 10, 64)
+	micros, err := strconv.ParseInt(string(raw.RealtimeTimestamp), 10, 64)
 	if err != nil {
 		return Entry{}, false
 	}
-	priority, err := strconv.Atoi(raw.Priority)
+	priority, err := strconv.Atoi(string(raw.Priority))
 	if err != nil {
 		priority = 6 // journald omits PRIORITY occasionally; default to "info"
 	}
-	msg, ok := raw.Message.(string)
-	if !ok {
-		return Entry{}, false // skip non-UTF8 binary payloads
-	}
+	msg := string(raw.Message)
 	// The unit gets its own column so queries can filter on it; the syslog
 	// identifier (the program name) stays in the text as readable context.
 	if raw.SyslogIdentifier != "" {
-		msg = raw.SyslogIdentifier + ": " + msg
+		msg = string(raw.SyslogIdentifier) + ": " + msg
+	}
+	// A user service's _SYSTEMD_UNIT is its user manager (user@1000.service);
+	// the service itself is named in _SYSTEMD_USER_UNIT.
+	unit := string(raw.UserUnit)
+	if unit == "" {
+		unit = string(raw.Unit)
 	}
 	return Entry{
 		Time:     time.UnixMicro(micros),
 		Severity: priority,
 		Source:   "journald",
-		Unit:     raw.Unit,
+		Unit:     unit,
 		Message:  msg,
-		Cursor:   raw.Cursor,
+		Cursor:   string(raw.Cursor),
 	}, true
 }

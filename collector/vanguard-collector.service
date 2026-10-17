@@ -1,0 +1,24 @@
+# systemd user unit for the VanguardMCP collector. Runs it in the background
+# with no terminal attached, restarts it if it crashes, and (with lingering
+# enabled) starts it at boot without anyone logging in.
+#
+# Install: see "Run as a background service" in ../Readme.md.
+
+[Unit]
+Description=VanguardMCP log collector (journald -> SQLite)
+Documentation=https://github.com/KeysToRealities/VanguardMCP
+
+[Service]
+Type=simple
+# %h is your home directory; %S is ~/.local/state. StateDirectory creates
+# ~/.local/state/vanguard if it doesn't exist.
+StateDirectory=vanguard
+ExecStart=%h/.local/bin/vanguard-collector -db %S/vanguard/sentinel.db -retention 168h -cleanup-interval 1h
+Restart=on-failure
+RestartSec=5
+# Exit status 2 means a bad flag in ExecStart; restarting can't fix that, so
+# stop instead of retrying every 5s.
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=default.target
