@@ -1,4 +1,4 @@
-// Package store owns the SQLite database that backs SentinelMCP: schema,
+// Package store owns the SQLite database that backs VanGuardMCP: schema,
 // writes, and the queries the MCP server (and this collector) need. WAL mode
 // is enabled so the Python MCP server can read concurrently while this
 // process keeps writing, without either side blocking the other.
@@ -43,7 +43,7 @@ CREATE INDEX IF NOT EXISTS idx_logs_time ON logs(time);
 CREATE INDEX IF NOT EXISTS idx_logs_severity_time ON logs(severity, time);
 
 -- External-content FTS index over message text, kept in sync by triggers so
--- search_logs (Sprint 2) can do full-text search without scanning logs.
+-- search_logs (Sprint 3) can do full-text search without scanning logs.
 CREATE VIRTUAL TABLE IF NOT EXISTS logs_fts USING fts5(
 	message,
 	content='logs',

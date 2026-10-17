@@ -1,11 +1,11 @@
-# systemd user unit for the VanguardMCP collector. Runs it in the background
+# systemd user unit for the VanGuardMCP collector. Runs it in the background
 # with no terminal attached, restarts it if it crashes, and (with lingering
 # enabled) starts it at boot without anyone logging in.
 #
-# Install: see "Run as a background service" in ../Readme.md.
+# Install: see "Run as a background service" in the top-level Readme.md.
 
 [Unit]
-Description=VanguardMCP log collector (journald -> SQLite)
+Description=VanGuardMCP log collector (journald -> SQLite)
 Documentation=https://github.com/KeysToRealities/VanguardMCP
 
 [Service]

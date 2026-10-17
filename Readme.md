@@ -1,8 +1,8 @@
-# VanguardMCP
+# VanGuardMCP
 
 # Project Description
 
-VanguardMCP gives an AI agent access to a Linux machine's system logs through
+VanGuardMCP gives an AI agent access to a Linux machine's system logs through
 the Model Context Protocol (MCP). It has two parts:
 
 1. **Collector (Go):** runs in the background whether or not an agent is
@@ -26,8 +26,6 @@ can read while the collector keeps writing.
 | systemd unit for the collector | Done |
 | Python MCP server | Planned |
 
-See [`collector/README.md`](collector/README.md) for collector internals.
-
 # Tech Stack
 
 - **Go 1.26:** the collector
@@ -47,7 +45,7 @@ See [`collector/README.md`](collector/README.md) for collector internals.
 ### 1. Clone the repo
 
 ```sh
-git clone <repo-url> VanguardMCP
+git clone https://github.com/KeysToRealities/VanguardMCP.git
 cd VanguardMCP
 ```
 
@@ -122,3 +120,17 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
+
+# Running the tests
+
+```sh
+cd collector
+go test ./...
+```
+
+The tests cover each Sprint 1 acceptance criterion that doesn't need a live
+journal: required fields (SCRUM-9), searches answered from indexes (SCRUM-10),
+retention cleanup (SCRUM-12), reads during a large cleanup (SCRUM-13) and
+journal field parsing (SCRUM-15), plus the schema migration, batch/cursor
+saving and flag validation. Streaming from a live journal and running as a
+service (SCRUM-16) are checked by hand.

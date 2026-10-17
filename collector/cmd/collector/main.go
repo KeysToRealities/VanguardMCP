@@ -1,4 +1,4 @@
-// Command collector is SentinelMCP's Stage 1: it runs continuously in the
+// Command collector is VanGuardMCP's Stage 1: it runs continuously in the
 // background, independent of whether an agent is connected, streaming
 // journald into the SQLite store and sweeping expired rows on a timer.
 package main
@@ -26,17 +26,9 @@ func main() {
 	cleanupInterval := flag.Duration("cleanup-interval", 1*time.Hour, "how often to sweep for expired rows")
 	flag.Parse()
 
-	// Reject non-positive durations before touching the database: a zero or
-	// negative retention puts the cleanup cutoff at or after now, which would
-	// delete every stored row, and a non-positive interval makes the cleanup
-	// ticker panic. Exit status 2 matches the flag package's own usage errors.
-	if *retention <= 0 {
-		fmt.Fprintf(os.Stderr, "invalid -retention %v: must be greater than 0 (e.g. 168h)\n", *retention)
-		os.Exit(2)
-	}
-	if *cleanupInterval <= 0 {
-		fmt.Fprintf(os.Stderr, "invalid -cleanup-interval %v: must be greater than 0 (e.g. 1h)\n", *cleanupInterval)
-		os.Exit(2)
+	if err := validateFlags(*retention, *cleanupInterval); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2) // matches the flag package's own usage errors
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -52,6 +44,20 @@ func main() {
 
 	runJournald(ctx, s)
 	log.Println("collector shut down")
+}
+
+// validateFlags rejects non-positive durations before the database is
+// touched: a zero or negative retention puts the cleanup cutoff at or after
+// now, which would delete every stored row, and a non-positive interval makes
+// the cleanup ticker panic.
+func validateFlags(retention, cleanupInterval time.Duration) error {
+	if retention <= 0 {
+		return fmt.Errorf("invalid -retention %v: must be greater than 0 (e.g. 168h)", retention)
+	}
+	if cleanupInterval <= 0 {
+		return fmt.Errorf("invalid -cleanup-interval %v: must be greater than 0 (e.g. 1h)", cleanupInterval)
+	}
+	return nil
 }
 
 // Writes are grouped: a batch is committed once it reaches journaldBatchSize

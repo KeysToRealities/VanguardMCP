@@ -1,0 +1,6 @@
+# Python dependencies for the VanGuardMCP MCP server (Sprint 3).
+# The Go collector manages its own dependencies in collector/go.mod.
+#
+# sqlite3 is part of the Python standard library, so it isn't listed here.
+
+mcp>=2.3,<3
