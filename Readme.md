@@ -9,7 +9,8 @@ the Model Context Protocol (MCP). It has two parts:
    connected. It streams the systemd journal into a local SQLite database and
    deletes entries older than the retention window.
 2. **MCP server (Python):** reads that database and exposes it to agents
-   through tools like `search_logs` and `get_service_status`. *Not built yet.*
+   through two tools: `query_logs` (search by time range, severity, unit or text)
+   and `tail_logs` (the most recent entries). *Planned for Sprint 3.*
 
 The two parts only share the SQLite file. It runs in WAL mode, so the server
 can read while the collector keeps writing.
@@ -22,7 +23,6 @@ can read while the collector keeps writing.
 | journald streaming with resume cursor | Done |
 | Retention cleanup | Done |
 | kmsg (kernel ring buffer) collection | Planned |
-| Service-status polling | Planned |
 | systemd unit for the collector | Done |
 | Python MCP server | Planned |
 

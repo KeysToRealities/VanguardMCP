@@ -139,16 +139,23 @@ func TestQueryFilters(t *testing.T) {
 
 // SCRUM-10: the common searches are answered from an index rather than by
 // scanning the whole table. Timing-based checks would be flaky in CI, so this
-// asserts on SQLite's query plan instead.
+// asserts on SQLite's plan for the per-severity query Query runs. No "TEMP
+// B-TREE" means rows come out of the index already in time order, so LIMIT
+// can stop early instead of reading every match first.
 func TestCommonSearchesUseIndexes(t *testing.T) {
 	s, _ := openTemp(t)
-	queries := map[string]string{
-		"by time and severity": `SELECT * FROM logs WHERE time >= 1 AND time <= 2 AND severity <= 3 ORDER BY time DESC LIMIT 10`,
-		"by unit":              `SELECT * FROM logs WHERE time >= 1 AND time <= 2 AND severity <= 7 AND unit = 'a' ORDER BY time DESC LIMIT 10`,
+	tests := []struct {
+		name  string
+		sql   string
+		args  []any
+		index string
+	}{
+		{"by time and severity", querySQL(false), []any{2, 1, 2, 10}, "idx_logs_severity_time"},
+		{"by unit", querySQL(true), []any{2, 1, 2, "a.service", 10}, "idx_logs_unit_severity_time"},
 	}
-	for name, q := range queries {
+	for _, tt := range tests {
 		var plan []string
-		rows, err := s.db.Query(`EXPLAIN QUERY PLAN ` + q)
+		rows, err := s.db.Query(`EXPLAIN QUERY PLAN `+tt.sql, tt.args...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -162,9 +169,53 @@ func TestCommonSearchesUseIndexes(t *testing.T) {
 		}
 		rows.Close()
 		joined := strings.Join(plan, " | ")
-		if !strings.Contains(joined, "USING INDEX") || strings.Contains(joined, "SCAN logs") {
-			t.Errorf("%s: want an index search, got plan %q", name, joined)
+		if !strings.Contains(joined, "USING INDEX "+tt.index+" ") || strings.Contains(joined, "SCAN logs") ||
+			strings.Contains(joined, "TEMP B-TREE") {
+			t.Errorf("%s: want an ordered search on %s, got plan %q", tt.name, tt.index, joined)
 		}
+	}
+}
+
+// Query merges the per-severity results: newest first across levels, limit
+// applied to the total, and rare severities found among many common ones.
+func TestQueryMergesSeverities(t *testing.T) {
+	s, _ := openTemp(t)
+	now := time.Now()
+	var batch []LogEntry
+	for i := 0; i < 500; i++ {
+		batch = append(batch, LogEntry{Time: now.Add(-time.Duration(i) * time.Second), Severity: 6, Source: "t", Message: "info"})
+	}
+	batch = append(batch,
+		LogEntry{Time: now.Add(-100 * time.Second), Severity: 2, Source: "t", Message: "crit-newer"},
+		LogEntry{Time: now.Add(-400 * time.Second), Severity: 0, Source: "t", Message: "emerg-older"},
+	)
+	if err := s.InsertBatch(batch, "cursor", "x"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.Query(now.Add(-time.Hour), now, 2, "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Message != "crit-newer" || got[1].Message != "emerg-older" {
+		t.Fatalf("rare severities: got %+v", got)
+	}
+
+	got, err = s.Query(now.Add(-time.Hour), now, 7, "", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 5 {
+		t.Fatalf("limit across levels: got %d rows, want 5", len(got))
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i].Time.After(got[i-1].Time) {
+			t.Errorf("row %d not newest-first after merge", i)
+		}
+	}
+
+	if got, err := s.Query(now.Add(-time.Hour), now, -1, "", 10); err != nil || len(got) != 0 {
+		t.Errorf("maxSeverity -1: got %d rows, err %v", len(got), err)
 	}
 }
 
@@ -196,9 +247,9 @@ func TestOpenMigratesOldSchema(t *testing.T) {
 		t.Errorf("old row after migration: got %d, want 1", n)
 	}
 	var idx int
-	s.db.QueryRow(`SELECT COUNT(*) FROM pragma_index_list('logs') WHERE name = 'idx_logs_unit_time'`).Scan(&idx)
+	s.db.QueryRow(`SELECT COUNT(*) FROM pragma_index_list('logs') WHERE name = 'idx_logs_unit_severity_time'`).Scan(&idx)
 	if idx != 1 {
-		t.Error("idx_logs_unit_time not created")
+		t.Error("idx_logs_unit_severity_time not created")
 	}
 	// Opening again must be a no-op, not a second ALTER TABLE.
 	s.Close()

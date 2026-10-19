@@ -7,6 +7,7 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"sort"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -43,7 +44,7 @@ CREATE INDEX IF NOT EXISTS idx_logs_time ON logs(time);
 CREATE INDEX IF NOT EXISTS idx_logs_severity_time ON logs(severity, time);
 
 -- External-content FTS index over message text, kept in sync by triggers so
--- search_logs (Sprint 3) can do full-text search without scanning logs.
+-- query_logs (Sprint 3) can do full-text search without scanning logs.
 CREATE VIRTUAL TABLE IF NOT EXISTS logs_fts USING fts5(
 	message,
 	content='logs',
@@ -113,7 +114,13 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
-	_, err = db.Exec(`CREATE INDEX IF NOT EXISTS idx_logs_unit_time ON logs(unit, time)`)
+	// Query looks up one (unit, severity) pair at a time, so the unit index
+	// leads with both; (unit, time) left SQLite filtering severity row by row.
+	// The old index is dropped once its replacement exists.
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_logs_unit_severity_time ON logs(unit, severity, time)`); err != nil {
+		return err
+	}
+	_, err = db.Exec(`DROP INDEX IF EXISTS idx_logs_unit_time`)
 	return err
 }
 
@@ -157,36 +164,79 @@ func (s *Store) InsertBatch(entries []LogEntry, stateKey, stateValue string) err
 
 // Query returns log rows in [since, until] with severity at least as severe
 // as maxSeverity (i.e. severity <= maxSeverity), newest first. A non-empty
-// unit restricts results to that systemd unit via idx_logs_unit_time;
-// otherwise the filters hit idx_logs_severity_time.
+// unit restricts results to that systemd unit.
+//
+// It runs one query per severity level and merges the results rather than
+// a single "severity <= ?" query. With a range on severity, SQLite walks
+// idx_logs_time and checks severity row by row, which is fast when matches
+// are common but scans the whole time range when they're rare: a week of
+// critical-only logs took ~1.8s at 1M rows. An equality on severity lets
+// each query read idx_logs_severity_time already in time order and stop
+// after limit rows, so every case stays in the low milliseconds. Severity
+// is syslog 0-7, so this is at most 8 small queries.
 func (s *Store) Query(since, until time.Time, maxSeverity int, unit string, limit int) ([]LogEntry, error) {
-	q := `SELECT id, time, severity, source, unit, message FROM logs
-		 WHERE time >= ? AND time <= ? AND severity <= ?`
-	args := []any{since.UnixMicro(), until.UnixMicro(), maxSeverity}
-	if unit != "" {
-		q += ` AND unit = ?`
-		args = append(args, unit)
-	}
-	q += ` ORDER BY time DESC LIMIT ?`
-	args = append(args, limit)
-
-	rows, err := s.db.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+	maxSeverity = min(maxSeverity, 7)
+	q := querySQL(unit != "")
 
 	var out []LogEntry
+	for sev := 0; sev <= maxSeverity; sev++ {
+		args := []any{sev, since.UnixMicro(), until.UnixMicro()}
+		if unit != "" {
+			args = append(args, unit)
+		}
+		args = append(args, limit)
+		if err := s.queryInto(&out, q, args...); err != nil {
+			return nil, err
+		}
+	}
+
+	// Each level is already newest-first; merge them and keep the newest
+	// limit overall. id breaks ties so results are stable.
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].Time.Equal(out[j].Time) {
+			return out[i].Time.After(out[j].Time)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// querySQL is the per-severity query Query runs, kept separate so tests can
+// check its plan. Parameters: severity, since, until, [unit,] limit.
+func querySQL(byUnit bool) string {
+	if !byUnit {
+		return `SELECT id, time, severity, source, unit, message FROM logs
+		 WHERE severity = ? AND time >= ? AND time <= ?
+		 ORDER BY time DESC LIMIT ?`
+	}
+	// Left to itself SQLite picks idx_logs_severity_time here and checks
+	// unit row by row, which is slow for a quiet unit on a busy system.
+	// migrate always creates this index, so naming it is safe.
+	return `SELECT id, time, severity, source, unit, message FROM logs
+		 INDEXED BY idx_logs_unit_severity_time
+		 WHERE severity = ? AND time >= ? AND time <= ? AND unit = ?
+		 ORDER BY time DESC LIMIT ?`
+}
+
+func (s *Store) queryInto(out *[]LogEntry, q string, args ...any) error {
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
 	for rows.Next() {
 		var e LogEntry
 		var micros int64
 		if err := rows.Scan(&e.ID, &micros, &e.Severity, &e.Source, &e.Unit, &e.Message); err != nil {
-			return nil, err
+			return err
 		}
 		e.Time = time.UnixMicro(micros)
-		out = append(out, e)
+		*out = append(*out, e)
 	}
-	return out, rows.Err()
+	return rows.Err()
 }
 
 // DeleteOlderThan removes rows past cutoff in batches of batchSize. Batching
