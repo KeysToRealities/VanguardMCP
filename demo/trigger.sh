@@ -9,7 +9,7 @@
 #   demo/trigger.sh port       # a program binds a port that's already taken
 #   demo/trigger.sh disk       # a program writes to a full device
 #   demo/trigger.sh exception  # a service crashes with an error no pattern knows
-#   demo/trigger.sh all        # all five, a few seconds apart
+#   demo/trigger.sh all        # all six, a few seconds apart
 #
 # Run demo/cleanup.sh afterwards to remove the demo entries.
 set -euo pipefail
@@ -91,5 +91,5 @@ case "${1:-}" in
 	disk) disk ;;
 	exception) exception ;;
 	all) oom; sleep 3; segfault; sleep 3; fail; sleep 3; port; sleep 3; disk; sleep 3; exception ;;
-	*) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+	*) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 2 ;;
 esac

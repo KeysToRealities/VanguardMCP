@@ -82,5 +82,5 @@ EOF
 case "${1:-}" in
 	restart) restart ;;
 	cursor) cursor ;;
-	*) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+	*) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 2 ;;
 esac
