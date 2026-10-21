@@ -6,8 +6,9 @@ VanGuardMCP gives an AI agent access to a Linux machine's system logs through
 the Model Context Protocol (MCP). It has two parts:
 
 1. **Collector (Go):** runs in the background whether or not an agent is
-   connected. It streams the systemd journal into a local SQLite database and
-   deletes entries older than the retention window.
+   connected. It streams the systemd journal, including kernel messages, into
+   a local SQLite database, tags common failures as they arrive, and deletes
+   entries older than the retention window.
 2. **MCP server (Python):** reads that database and exposes it to agents
    through two tools: `query_logs` (search by time range, severity, unit or text)
    and `tail_logs` (the most recent entries). *Planned for Sprint 3.*
@@ -22,9 +23,64 @@ can read while the collector keeps writing.
 | SQLite storage (indexes, full-text search) | Done |
 | journald streaming with resume cursor | Done |
 | Retention cleanup | Done |
-| kmsg (kernel ring buffer) collection | Planned |
+| Kernel messages (through journald) | Done |
+| Failure pattern recognition | Done |
+| Recovery from a corrupted resume cursor | Done |
+| Incident linking (failures grouped, service attached) | Done |
 | systemd unit for the collector | Done |
 | Python MCP server | Planned |
+
+### Recognized failures
+
+Each log row has a `pattern` column naming the failure it shows, if any, and
+a `details` column with what was extracted from the message as JSON.
+
+| `pattern` | Recognized from | `details` |
+|---|---|---|
+| `oom_kill` | kernel OOM killer (system-wide or cgroup limit), systemd-oomd | `process`, `pid`, `anon_rss_kb`, `killer`, `scope` or `cgroup` |
+| `segfault` | kernel segfault report | `process`, `pid`, `address`, `ip`, `object` |
+| `core_dump` | systemd-coredump (if installed) | `process`, `pid`, `uid` |
+| `service_failed` | systemd "Failed with result" | `unit`, `result` (`exit-code`, `oom-kill`, `core-dump`, `signal`, ...) |
+| `port_in_use` | "Address already in use" / `EADDRINUSE` | `unit`, `port` when the message names one |
+| `disk_full` | "No space left on device" / `ENOSPC` | `unit` |
+
+Kernel messages are stored with `source = 'kernel'`. To list recent failures:
+
+```sql
+SELECT datetime(time/1000000,'unixepoch','localtime') AS t, pattern, details, message
+FROM logs WHERE pattern != '' ORDER BY time DESC LIMIT 20;
+```
+
+When the rules change, rows already stored are re-tagged once on the next
+collector start.
+
+### Incidents
+
+The collector also groups the lines of each failure into one row of the
+`incidents` table, a few seconds after they arrive:
+
+| Column | Meaning |
+|---|---|
+| `kind` | `oom_kill`, `segfault`, `core_dump` or `service_failed` |
+| `unit` | The service it happened to, even for kernel events (read from the kernel's cgroup path) |
+| `summary` | One sentence, e.g. *myapp.service: python3 (pid 4242) was killed for running out of memory at its 512 MB memory limit, using 511 MB; result oom-kill.* |
+| `details` | JSON: process, pid, memory limit and usage, exit status, cause (`port_in_use`, `disk_full`), `last_output` ... |
+| `report` | Raw lines folded into the incident instead of kept as rows (the kernel's ~110-line OOM report, a segfault's code dump) |
+
+When a service fails, its own last output (up to 20 lines since it last
+started) is linked to the incident too, whatever the text says. That way an
+error no pattern recognizes, such as a Python exception, still explains the
+failure: the line that reads like an error is quoted as `last_output` in the
+summary.
+
+The lines that stay as log rows point to their incident through
+`logs.incident_id`. One OOM kill goes from about 116 rows to 5 linked rows
+plus the incident.
+
+```sql
+SELECT datetime(start_time/1000000,'unixepoch','localtime') AS t, kind, unit, summary
+FROM incidents ORDER BY start_time DESC LIMIT 10;
+```
 
 # Tech Stack
 
@@ -121,6 +177,22 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
+# Demo
+
+Shows the collector recognizing real failures, with no UI needed. Use two
+terminals side by side:
+
+```sh
+python3 demo/watch.py          # terminal 1: live view, refreshes every second
+demo/trigger.sh oom            # terminal 2: oom | segfault | fail | port | disk | exception | all
+demo/resilience.sh restart     # kill -9 the service; it comes back, nothing duplicated
+demo/resilience.sh cursor      # corrupted bookmark on a database copy; it recovers
+demo/cleanup.sh                # afterwards: remove the demo entries
+```
+
+Every failure runs in a throwaway `vgdemo-*` user service, so nothing else on
+the machine is affected.
+
 # Running the tests
 
 ```sh
@@ -128,9 +200,11 @@ cd collector
 go test ./...
 ```
 
-The tests cover each Sprint 1 acceptance criterion that doesn't need a live
-journal: required fields (SCRUM-9), searches answered from indexes (SCRUM-10),
+The tests cover each acceptance criterion that doesn't need a live journal:
+required fields (SCRUM-9), searches answered from indexes (SCRUM-10),
 retention cleanup (SCRUM-12), reads during a large cleanup (SCRUM-13) and
-journal field parsing (SCRUM-15), plus the schema migration, batch/cursor
-saving and flag validation. Streaming from a live journal and running as a
-service (SCRUM-16) are checked by hand.
+journal field parsing (SCRUM-15) from Sprint 1; kernel message tagging,
+failure pattern recognition and re-tagging, and corrupted-cursor detection
+from Sprint 2; plus the schema migrations, batch/cursor saving and flag
+validation. Streaming from a live journal and running as a service
+(SCRUM-16) are checked by hand.

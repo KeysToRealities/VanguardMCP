@@ -219,8 +219,10 @@ func TestQueryMergesSeverities(t *testing.T) {
 	}
 }
 
-// A database created before the unit column existed is upgraded in place
-// without losing rows.
+// A database created by an earlier version (here, before the unit column and
+// with the old update trigger) is upgraded in place without losing rows:
+// new columns and indexes appear, kernel rows move to source 'kernel', and
+// the update trigger stops rewriting the full-text index for tag changes.
 func TestOpenMigratesOldSchema(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "old.db")
 	old, err := sql.Open("sqlite", path)
@@ -232,7 +234,13 @@ func TestOpenMigratesOldSchema(t *testing.T) {
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			time INTEGER NOT NULL, severity INTEGER NOT NULL,
 			source TEXT NOT NULL, message TEXT NOT NULL);
+		CREATE VIRTUAL TABLE logs_fts USING fts5(message, content='logs', content_rowid='id');
+		CREATE TRIGGER logs_au AFTER UPDATE ON logs BEGIN
+			INSERT INTO logs_fts(logs_fts, rowid, message) VALUES('delete', old.id, old.message);
+			INSERT INTO logs_fts(rowid, message) VALUES (new.id, new.message);
+		END;
 		INSERT INTO logs (time, severity, source, message) VALUES (1, 6, 'journald', 'kept');
+		INSERT INTO logs (time, severity, source, message) VALUES (2, 3, 'journald', 'kernel: Out of memory: Killed process 7 (x)');
 	`); err != nil {
 		t.Fatal(err)
 	}
@@ -243,14 +251,31 @@ func TestOpenMigratesOldSchema(t *testing.T) {
 		t.Fatalf("Open old schema: %v", err)
 	}
 	defer s.Close()
-	if n := count(t, s, `message = 'kept' AND unit = ''`); n != 1 {
-		t.Errorf("old row after migration: got %d, want 1", n)
+
+	if n := count(t, s, `message = 'kept' AND unit = '' AND pattern = '' AND details = '' AND source = 'journald'`); n != 1 {
+		t.Errorf("ordinary old row after migration: got %d, want 1", n)
 	}
-	var idx int
-	s.db.QueryRow(`SELECT COUNT(*) FROM pragma_index_list('logs') WHERE name = 'idx_logs_unit_severity_time'`).Scan(&idx)
-	if idx != 1 {
-		t.Error("idx_logs_unit_severity_time not created")
+	if n := count(t, s, `message LIKE 'kernel: %' AND source = 'kernel'`); n != 1 {
+		t.Errorf("old kernel row not moved to source 'kernel'")
 	}
+	for _, name := range []string{"idx_logs_unit_severity_time", "idx_logs_pattern_time"} {
+		var idx int
+		s.db.QueryRow(`SELECT COUNT(*) FROM pragma_index_list('logs') WHERE name = ?`, name).Scan(&idx)
+		if idx != 1 {
+			t.Errorf("%s not created", name)
+		}
+	}
+	var trigger string
+	s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'logs_au'`).Scan(&trigger)
+	if !strings.Contains(trigger, "UPDATE OF message") {
+		t.Errorf("logs_au not replaced: %s", trigger)
+	}
+	var version int
+	s.db.QueryRow(`PRAGMA user_version`).Scan(&version)
+	if version != schemaVersion {
+		t.Errorf("user_version = %d, want %d", version, schemaVersion)
+	}
+
 	// Opening again must be a no-op, not a second ALTER TABLE.
 	s.Close()
 	if s2, err := Open(path); err != nil {
@@ -347,5 +372,130 @@ func TestReadsDuringCleanup(t *testing.T) {
 	}
 	if slowest > time.Second {
 		t.Errorf("slowest read during cleanup took %v", slowest)
+	}
+}
+
+func TestPatternRoundTripAndQuery(t *testing.T) {
+	s, _ := openTemp(t)
+	now := time.Now().Truncate(time.Microsecond)
+	if err := s.InsertBatch([]LogEntry{
+		{Time: now.Add(-3 * time.Minute), Severity: 3, Source: "kernel", Message: "kernel: oom",
+			Pattern: "oom_kill", Details: map[string]string{"pid": "7", "process": "x"}},
+		{Time: now.Add(-2 * time.Minute), Severity: 6, Source: "journald", Message: "plain"},
+		{Time: now.Add(-1 * time.Minute), Severity: 4, Source: "journald", Message: "systemd: a.service: Failed",
+			Pattern: "service_failed", Details: map[string]string{"unit": "a.service"}},
+	}, "cursor", "x"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.QueryPattern(now.Add(-time.Hour), now, "oom_kill", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Details["pid"] != "7" || got[0].Details["process"] != "x" || got[0].Source != "kernel" {
+		t.Fatalf("by name: got %+v", got)
+	}
+
+	got, err = s.QueryPattern(now.Add(-time.Hour), now, "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Pattern != "service_failed" || got[1].Pattern != "oom_kill" {
+		t.Fatalf("any pattern, newest first: got %+v", got)
+	}
+
+	// Untagged rows store '' for details, not '{}' or 'null'.
+	if n := count(t, s, `message = 'plain' AND pattern = '' AND details = ''`); n != 1 {
+		t.Error("untagged row stored non-empty pattern or details")
+	}
+	plain, _ := s.Query(now.Add(-time.Hour), now, 7, "", 10)
+	for _, e := range plain {
+		if e.Message == "plain" && e.Details != nil {
+			t.Errorf("untagged row read back with details %v", e.Details)
+		}
+	}
+}
+
+func TestPatternQueriesUseIndex(t *testing.T) {
+	s, _ := openTemp(t)
+	for _, byName := range []bool{true, false} {
+		args := patternArgs(time.UnixMicro(1), time.UnixMicro(2), map[bool]string{true: "oom_kill", false: ""}[byName], 10)
+		var plan []string
+		rows, err := s.db.Query(`EXPLAIN QUERY PLAN `+patternSQL(byName), args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			rows.Scan(&id, &parent, &notused, &detail)
+			plan = append(plan, detail)
+		}
+		rows.Close()
+		joined := strings.Join(plan, " | ")
+		if !strings.Contains(joined, "USING INDEX idx_logs_pattern_time") || strings.Contains(joined, "SCAN logs") {
+			t.Errorf("byName=%v: want idx_logs_pattern_time, got %q", byName, joined)
+		}
+	}
+}
+
+func TestRetagPatterns(t *testing.T) {
+	s, _ := openTemp(t)
+	now := time.Now()
+	var batch []LogEntry
+	for i := 0; i < 4500; i++ { // more than one chunk
+		batch = append(batch, LogEntry{Time: now, Severity: 6, Source: "journald", Message: fmt.Sprintf("line %d", i)})
+	}
+	batch = append(batch, LogEntry{Time: now, Severity: 3, Source: "journald", Message: "BOOM"})
+	if err := s.InsertBatch(batch, "cursor", "x"); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := 0
+	v1 := func(source, unit, message string) (string, map[string]string) {
+		calls++
+		if message == "BOOM" {
+			return "boom", map[string]string{"k": "v"}
+		}
+		return "", nil
+	}
+	n, err := s.RetagPatterns("1", v1)
+	if err != nil || n != 1 {
+		t.Fatalf("first run: changed %d, err %v; want 1", n, err)
+	}
+	if calls != 4501 {
+		t.Errorf("detector saw %d rows, want 4501", calls)
+	}
+	if got := count(t, s, `pattern = 'boom' AND details = '{"k":"v"}'`); got != 1 {
+		t.Error("row not tagged")
+	}
+
+	calls = 0
+	if n, err := s.RetagPatterns("1", v1); err != nil || n != 0 || calls != 0 {
+		t.Errorf("same version should be skipped: changed %d, calls %d, err %v", n, calls, err)
+	}
+
+	// New rules that no longer match clear the old tag.
+	none := func(string, string, string) (string, map[string]string) { return "", nil }
+	if n, err := s.RetagPatterns("2", none); err != nil || n != 1 {
+		t.Errorf("version 2: changed %d, err %v; want 1", n, err)
+	}
+	if got := count(t, s, `pattern != '' OR details != ''`); got != 0 {
+		t.Errorf("%d rows still tagged", got)
+	}
+}
+
+func TestNewestTime(t *testing.T) {
+	s, _ := openTemp(t)
+	if _, found, err := s.NewestTime(); err != nil || found {
+		t.Fatalf("empty table: found=%v err=%v", found, err)
+	}
+	now := time.Now().Truncate(time.Microsecond)
+	s.InsertBatch([]LogEntry{
+		{Time: now.Add(-time.Hour), Severity: 6, Source: "t", Message: "a"},
+		{Time: now, Severity: 6, Source: "t", Message: "b"},
+	}, "cursor", "x")
+	if got, found, err := s.NewestTime(); err != nil || !found || !got.Equal(now) {
+		t.Errorf("got %v found=%v err=%v, want %v", got, found, err, now)
 	}
 }

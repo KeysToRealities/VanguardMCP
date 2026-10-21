@@ -1,8 +1,12 @@
 package journald
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"os/exec"
 	"testing"
+	"time"
 )
 
 // parse runs one journalctl -o json line through the same steps as Stream.
@@ -23,6 +27,7 @@ func TestNormalize(t *testing.T) {
 		severity int
 		unit     string
 		message  string
+		source   string // "" means "journald"
 	}{
 		{
 			name:     "plain text",
@@ -65,6 +70,11 @@ func TestNormalize(t *testing.T) {
 			severity: 6, message: "",
 		},
 		{
+			name:     "kernel transport",
+			line:     `{` + base + `,"PRIORITY":"3","_TRANSPORT":"kernel","SYSLOG_IDENTIFIER":"kernel","MESSAGE":"Out of memory: Killed process 7 (x)"}`,
+			severity: 3, message: "kernel: Out of memory: Killed process 7 (x)", source: "kernel",
+		},
+		{
 			name:     "missing priority defaults to info",
 			line:     `{` + base + `,"MESSAGE":"m"}`,
 			severity: 6, message: "m",
@@ -80,7 +90,11 @@ func TestNormalize(t *testing.T) {
 				t.Errorf("got severity=%d unit=%q message=%q, want %d %q %q",
 					e.Severity, e.Unit, e.Message, tt.severity, tt.unit, tt.message)
 			}
-			if e.Time.UnixMicro() != 1760000000123456 || e.Cursor != "c1" || e.Source != "journald" {
+			wantSource := tt.source
+			if wantSource == "" {
+				wantSource = "journald"
+			}
+			if e.Time.UnixMicro() != 1760000000123456 || e.Cursor != "c1" || e.Source != wantSource {
 				t.Errorf("got time=%d cursor=%q source=%q", e.Time.UnixMicro(), e.Cursor, e.Source)
 			}
 		})
@@ -90,5 +104,20 @@ func TestNormalize(t *testing.T) {
 func TestNormalizeDropsEntryWithoutTimestamp(t *testing.T) {
 	if _, ok := parse(t, `{"__CURSOR":"c1","MESSAGE":"m"}`); ok {
 		t.Error("entry without __REALTIME_TIMESTAMP should be dropped")
+	}
+}
+
+// A corrupted cursor makes journalctl fail every time; Stream must report it
+// as ErrInvalidCursor so the collector can fall back instead of retrying it
+// forever. Runs against the real journalctl, so it's skipped without one.
+func TestStreamReportsInvalidCursor(t *testing.T) {
+	if _, err := exec.LookPath("journalctl"); err != nil {
+		t.Skip("journalctl not available")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := Stream(ctx, Position{Cursor: "not-a-cursor"}, func(Entry) error { return nil })
+	if !errors.Is(err, ErrInvalidCursor) {
+		t.Fatalf("got %v, want ErrInvalidCursor", err)
 	}
 }

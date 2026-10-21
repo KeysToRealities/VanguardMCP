@@ -6,8 +6,10 @@ package journald
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -34,6 +36,7 @@ type rawEntry struct {
 	SyslogIdentifier  field `json:"SYSLOG_IDENTIFIER"`
 	Unit              field `json:"_SYSTEMD_UNIT"`
 	UserUnit          field `json:"_SYSTEMD_USER_UNIT"`
+	Transport         field `json:"_TRANSPORT"`
 }
 
 // field decodes one journald field. Journald fields are byte strings, and
@@ -69,16 +72,37 @@ func (f *field) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Stream follows the journal from afterCursor (empty = start at the current
-// tail) and calls fn for each entry, in order, until ctx is cancelled or
-// journalctl exits on its own. It returns when the stream ends; callers that
-// want "runs continuously" should reconnect in a loop (see cmd/collector).
-func Stream(ctx context.Context, afterCursor string, fn func(Entry) error) error {
-	args := []string{"-o", "json", "--follow", "-n", "0"}
-	if afterCursor != "" {
-		args = append(args, "--after-cursor", afterCursor)
+// Position says where Stream starts reading. Cursor resumes right after
+// that entry; otherwise Since starts at that time; with neither, it starts
+// at the current tail.
+type Position struct {
+	Cursor string
+	Since  time.Time
+}
+
+// ErrInvalidCursor means journalctl couldn't use the saved cursor at all
+// (it's corrupted, not merely old: an old cursor resumes from the nearest
+// entry still on disk). Resuming from the same cursor will never succeed.
+var ErrInvalidCursor = errors.New("journalctl rejected the saved cursor")
+
+// Stream follows the journal from pos and calls fn for each entry, in order,
+// until ctx is cancelled or journalctl exits on its own. It returns when the
+// stream ends; callers that want "runs continuously" should reconnect in a
+// loop (see cmd/collector).
+func Stream(ctx context.Context, pos Position, fn func(Entry) error) error {
+	args := []string{"-o", "json", "--follow"}
+	switch {
+	case pos.Cursor != "":
+		args = append(args, "-n", "0", "--after-cursor", pos.Cursor)
+	case !pos.Since.IsZero():
+		// --since takes whole seconds; the caller drops anything it already has.
+		args = append(args, "--since", "@"+strconv.FormatInt(pos.Since.Unix(), 10))
+	default:
+		args = append(args, "-n", "0")
 	}
 	cmd := exec.CommandContext(ctx, "journalctl", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -118,7 +142,11 @@ func Stream(ctx context.Context, afterCursor string, fn func(Entry) error) error
 		return fmt.Errorf("read journalctl output: %w", scanErr)
 	}
 	if waitErr != nil && ctx.Err() == nil {
-		return fmt.Errorf("journalctl exited: %w", waitErr)
+		msg := strings.TrimSpace(stderr.String())
+		if strings.Contains(msg, "Failed to seek to cursor") {
+			return fmt.Errorf("%w: %s", ErrInvalidCursor, msg)
+		}
+		return fmt.Errorf("journalctl exited: %w: %s", waitErr, msg)
 	}
 	return nil
 }
@@ -144,10 +172,17 @@ func normalize(raw rawEntry) (Entry, bool) {
 	if unit == "" {
 		unit = string(raw.Unit)
 	}
+	// journald reads the kernel's ring buffer itself and marks those entries
+	// with _TRANSPORT=kernel; keep them apart so kernel failures (OOM kills,
+	// segfaults) can be told from programs that merely print similar text.
+	source := "journald"
+	if raw.Transport == "kernel" {
+		source = "kernel"
+	}
 	return Entry{
 		Time:     time.UnixMicro(micros),
 		Severity: priority,
-		Source:   "journald",
+		Source:   source,
 		Unit:     unit,
 		Message:  msg,
 		Cursor:   string(raw.Cursor),
