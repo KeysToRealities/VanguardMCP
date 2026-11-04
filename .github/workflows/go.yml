@@ -9,17 +9,26 @@ on:
   pull_request:
     branches: [ "main" ]
 
+permissions:
+  contents: read
+
 jobs:
 
   build:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        # The Go module lives in collector/, not the repo root.
+        working-directory: collector
     steps:
     - uses: actions/checkout@v4
 
     - name: Set up Go
-      uses: actions/setup-go@v4
+      uses: actions/setup-go@v5
       with:
-        go-version: '1.20'
+        # Read the version from go.mod so CI always matches the module.
+        go-version-file: collector/go.mod
+        cache-dependency-path: collector/go.sum
 
     - name: Build
       run: go build -v ./...
