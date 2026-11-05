@@ -41,7 +41,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("open store: %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	// Tag rows stored before these pattern rules existed (or under older
 	// ones). Runs before streaming starts, and only when the rules changed.

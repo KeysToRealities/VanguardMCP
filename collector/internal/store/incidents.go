@@ -102,7 +102,7 @@ func (s *Store) LinkIncidents(upTo int64) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	l := &linker{tx: tx}
 	if err := l.run(upTo); err != nil {
@@ -595,7 +595,7 @@ func (l *linker) rows(q string, args ...any) ([]row, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rs.Close()
+	defer func() { _ = rs.Close() }()
 	var out []row
 	for rs.Next() {
 		var r row
@@ -760,7 +760,7 @@ func scanIncidents(rs *sql.Rows, err error) ([]Incident, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rs.Close()
+	defer func() { _ = rs.Close() }()
 	var out []Incident
 	for rs.Next() {
 		var inc Incident

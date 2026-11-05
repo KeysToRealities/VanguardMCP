@@ -17,7 +17,7 @@ func openTemp(t *testing.T) (*Store, string) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	t.Cleanup(func() { s.Close() })
+	t.Cleanup(func() { _ = s.Close() })
 	return s, path
 }
 
@@ -38,7 +38,7 @@ func TestSchemaRequiresCoreFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	notNull := map[string]bool{}
 	for rows.Next() {
 		var name string
@@ -167,7 +167,7 @@ func TestCommonSearchesUseIndexes(t *testing.T) {
 			}
 			plan = append(plan, detail)
 		}
-		rows.Close()
+		_ = rows.Close()
 		joined := strings.Join(plan, " | ")
 		if !strings.Contains(joined, "USING INDEX "+tt.index+" ") || strings.Contains(joined, "SCAN logs") ||
 			strings.Contains(joined, "TEMP B-TREE") {
@@ -244,13 +244,15 @@ func TestOpenMigratesOldSchema(t *testing.T) {
 	`); err != nil {
 		t.Fatal(err)
 	}
-	old.Close()
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	s, err := Open(path)
 	if err != nil {
 		t.Fatalf("Open old schema: %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	if n := count(t, s, `message = 'kept' AND unit = '' AND pattern = '' AND details = '' AND source = 'journald'`); n != 1 {
 		t.Errorf("ordinary old row after migration: got %d, want 1", n)
@@ -260,28 +262,36 @@ func TestOpenMigratesOldSchema(t *testing.T) {
 	}
 	for _, name := range []string{"idx_logs_unit_severity_time", "idx_logs_pattern_time"} {
 		var idx int
-		s.db.QueryRow(`SELECT COUNT(*) FROM pragma_index_list('logs') WHERE name = ?`, name).Scan(&idx)
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM pragma_index_list('logs') WHERE name = ?`, name).Scan(&idx); err != nil {
+			t.Fatalf("look up index %s: %v", name, err)
+		}
 		if idx != 1 {
 			t.Errorf("%s not created", name)
 		}
 	}
 	var trigger string
-	s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'logs_au'`).Scan(&trigger)
+	if err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'logs_au'`).Scan(&trigger); err != nil {
+		t.Fatalf("read logs_au trigger: %v", err)
+	}
 	if !strings.Contains(trigger, "UPDATE OF message") {
 		t.Errorf("logs_au not replaced: %s", trigger)
 	}
 	var version int
-	s.db.QueryRow(`PRAGMA user_version`).Scan(&version)
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatalf("read user_version: %v", err)
+	}
 	if version != schemaVersion {
 		t.Errorf("user_version = %d, want %d", version, schemaVersion)
 	}
 
 	// Opening again must be a no-op, not a second ALTER TABLE.
-	s.Close()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if s2, err := Open(path); err != nil {
 		t.Errorf("reopen after migration: %v", err)
 	} else {
-		s2.Close()
+		_ = s2.Close()
 	}
 }
 
@@ -331,7 +341,7 @@ func TestReadsDuringCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reader.Close()
+	defer func() { _ = reader.Close() }()
 
 	done := make(chan struct{})
 	var wg sync.WaitGroup
@@ -428,10 +438,12 @@ func TestPatternQueriesUseIndex(t *testing.T) {
 		for rows.Next() {
 			var id, parent, notused int
 			var detail string
-			rows.Scan(&id, &parent, &notused, &detail)
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatal(err)
+			}
 			plan = append(plan, detail)
 		}
-		rows.Close()
+		_ = rows.Close()
 		joined := strings.Join(plan, " | ")
 		if !strings.Contains(joined, "USING INDEX idx_logs_pattern_time") || strings.Contains(joined, "SCAN logs") {
 			t.Errorf("byName=%v: want idx_logs_pattern_time, got %q", byName, joined)
@@ -491,10 +503,12 @@ func TestNewestTime(t *testing.T) {
 		t.Fatalf("empty table: found=%v err=%v", found, err)
 	}
 	now := time.Now().Truncate(time.Microsecond)
-	s.InsertBatch([]LogEntry{
+	if err := s.InsertBatch([]LogEntry{
 		{Time: now.Add(-time.Hour), Severity: 6, Source: "t", Message: "a"},
 		{Time: now, Severity: 6, Source: "t", Message: "b"},
-	}, "cursor", "x")
+	}, "cursor", "x"); err != nil {
+		t.Fatal(err)
+	}
 	if got, found, err := s.NewestTime(); err != nil || !found || !got.Equal(now) {
 		t.Errorf("got %v found=%v err=%v, want %v", got, found, err, now)
 	}

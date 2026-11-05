@@ -108,11 +108,11 @@ func Open(path string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 
 	if _, err := db.Exec(schema); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
 	if err := migrate(db); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
 	return &Store{db: db}, nil
@@ -204,7 +204,7 @@ func (s *Store) InsertBatch(entries []LogEntry, stateKey, stateValue string) err
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() // no-op once committed
+	defer func() { _ = tx.Rollback() }() // no-op once committed
 
 	stmt, err := tx.Prepare(
 		`INSERT INTO logs (time, severity, source, unit, message, pattern, details)
@@ -213,7 +213,7 @@ func (s *Store) InsertBatch(entries []LogEntry, stateKey, stateValue string) err
 	if err != nil {
 		return err
 	}
-	defer stmt.Close()
+	defer func() { _ = stmt.Close() }()
 
 	for _, e := range entries {
 		details, err := encodeDetails(e.Details)
@@ -338,7 +338,7 @@ func (s *Store) queryInto(out *[]LogEntry, q string, args ...any) error {
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var e LogEntry
 		var micros int64
@@ -405,12 +405,12 @@ func (s *Store) RetagPatterns(version string, detect Detector) (int, error) {
 		for rows.Next() {
 			var r row
 			if err := rows.Scan(&r.id, &r.source, &r.unit, &r.message, &r.pattern, &r.details); err != nil {
-				rows.Close()
+				_ = rows.Close()
 				return changed, err
 			}
 			batch = append(batch, r)
 		}
-		rows.Close()
+		_ = rows.Close()
 		if err := rows.Err(); err != nil {
 			return changed, err
 		}
@@ -427,14 +427,14 @@ func (s *Store) RetagPatterns(version string, detect Detector) (int, error) {
 			pattern, d := detect(r.source, r.unit, r.message)
 			details, err := encodeDetails(d)
 			if err != nil {
-				tx.Rollback()
+				_ = tx.Rollback()
 				return changed, err
 			}
 			if pattern == r.pattern && details == r.details {
 				continue
 			}
 			if _, err := tx.Exec(`UPDATE logs SET pattern = ?, details = ? WHERE id = ?`, pattern, details, r.id); err != nil {
-				tx.Rollback()
+				_ = tx.Rollback()
 				return changed, err
 			}
 			changed++
