@@ -85,6 +85,10 @@ type Position struct {
 // entry still on disk). Resuming from the same cursor will never succeed.
 var ErrInvalidCursor = errors.New("journalctl rejected the saved cursor")
 
+// journalctlPath is the command Stream runs. Tests point it at a fake that
+// replays captured output, so they don't depend on the machine's journal.
+var journalctlPath = "journalctl"
+
 // Stream follows the journal from pos and calls fn for each entry, in order,
 // until ctx is cancelled or journalctl exits on its own. It returns when the
 // stream ends; callers that want "runs continuously" should reconnect in a
@@ -100,7 +104,7 @@ func Stream(ctx context.Context, pos Position, fn func(Entry) error) error {
 	default:
 		args = append(args, "-n", "0")
 	}
-	cmd := exec.CommandContext(ctx, "journalctl", args...)
+	cmd := exec.CommandContext(ctx, journalctlPath, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
