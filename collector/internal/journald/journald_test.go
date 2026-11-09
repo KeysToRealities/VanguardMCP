@@ -7,8 +7,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"reflect"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -126,61 +127,95 @@ func TestStreamReportsInvalidCursor(t *testing.T) {
 	}
 }
 
-// Kernel messages (OOM kills, segfaults) are what the collector is for, and
-// losing them is silent: a user who can't read the system journal still gets
-// output from journalctl, just none of the kernel's. So make the kernel log a
-// line we can recognise, a segfault with a known PID, and check that Stream
-// delivers it as a kernel entry. Needs journalctl and python3.
-func TestStreamSeesKernelMessages(t *testing.T) {
-	for _, bin := range []string{"journalctl", "python3"} {
-		if _, err := exec.LookPath(bin); err != nil {
-			t.Skipf("%s not available", bin)
-		}
+// fakeJournalctl points Stream at a script that records the arguments it was
+// given and prints testdata/journalctl.jsonl: real lines captured from
+// journalctl -o json, including a kernel segfault. Hermetic: it never reads
+// the machine's journal and leaves nothing behind.
+func fakeJournalctl(t *testing.T) (argsFile string) {
+	t.Helper()
+	fixture, err := filepath.Abs("testdata/journalctl.jsonl")
+	if err != nil {
+		t.Fatal(err)
 	}
-	// With exception-trace off, the kernel doesn't log segfaults at all.
-	if b, err := os.ReadFile("/proc/sys/debug/exception-trace"); err == nil && strings.TrimSpace(string(b)) == "0" {
-		t.Skip("debug.exception-trace is 0: the kernel won't log the segfault")
+	dir := t.TempDir()
+	argsFile = filepath.Join(dir, "args")
+	script := filepath.Join(dir, "journalctl")
+	body := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\ncat %q\n", argsFile, fixture)
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
 	}
+	old := journalctlPath
+	journalctlPath = script
+	t.Cleanup(func() { journalctlPath = old })
+	return argsFile
+}
 
-	// --since has one-second resolution; start a little early.
-	since := time.Now().Add(-2 * time.Second)
-
-	// Reading address 0 makes the kernel log "python3[PID]: segfault at 0 ...".
-	// PR_SET_DUMPABLE (4) = 0 first, so no core dump is written or handed to a
-	// crash reporter such as apport or systemd-coredump on every run.
-	crash := exec.Command("python3", "-c",
-		"import ctypes; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); ctypes.string_at(0)")
-	_ = crash.Run() // exits with SIGSEGV by design; checked below
-	if crash.ProcessState == nil {
-		t.Fatal("python3 did not start")
-	}
-	if ws, ok := crash.ProcessState.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != syscall.SIGSEGV {
-		t.Skipf("python3 did not segfault (%v), so there is no kernel line to look for", crash.ProcessState)
-	}
-	want := fmt.Sprintf("[%d]: segfault at", crash.Process.Pid)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	errFound := errors.New("found")
-	kernelEntries := 0
-	err := Stream(ctx, Position{Since: since}, func(e Entry) error {
-		if e.Source != "kernel" {
-			return nil
-		}
-		kernelEntries++
-		if strings.Contains(e.Message, want) {
-			return errFound
-		}
+// Real journalctl output, kernel line included, goes through Stream the way
+// the collector reads it. Replaces a live check in CI: the live version
+// (journald_integration_test.go) depends on the machine and writes to its
+// journal, so it only runs with -tags integration.
+func TestStreamDeliversJournalctlOutput(t *testing.T) {
+	argsFile := fakeJournalctl(t)
+	var got []Entry
+	err := Stream(context.Background(), Position{Cursor: "c1"}, func(e Entry) error {
+		got = append(got, e)
 		return nil
 	})
-	switch {
-	case errors.Is(err, errFound):
-		return
-	case kernelEntries == 0:
-		t.Fatalf("no kernel entries reached Stream in 10s (err: %v). Either this user can't "+
-			"read the system journal (it needs the systemd-journal or adm group), or "+
-			"normalize no longer marks _TRANSPORT=kernel entries as source \"kernel\".", err)
-	default:
-		t.Fatalf("saw %d kernel entries but not %q in 10s (err: %v)", kernelEntries, want, err)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+
+	// The malformed middle line is skipped; both real entries arrive, in order.
+	if len(got) != 2 {
+		t.Fatalf("got %d entries, want 2: %+v", len(got), got)
+	}
+	kernel, service := got[0], got[1]
+	if kernel.Source != "kernel" || kernel.Unit != "" ||
+		!strings.HasPrefix(kernel.Message, "kernel: python3[857076]: segfault at 0") {
+		t.Errorf("kernel entry = %+v, want source kernel, no unit, message \"kernel: python3[857076]: segfault at 0 ...\"", kernel)
+	}
+	if !kernel.Time.Equal(time.UnixMicro(1793917240943752)) || kernel.Severity != 6 || !strings.Contains(kernel.Cursor, "i=18768e") {
+		t.Errorf("kernel entry time/severity/cursor = %v/%d/%q", kernel.Time, kernel.Severity, kernel.Cursor)
+	}
+	if service.Source != "journald" || service.Unit != "NetworkManager.service" ||
+		!strings.HasPrefix(service.Message, "NetworkManager: <info>") {
+		t.Errorf("service entry = %+v, want source journald, unit NetworkManager.service", service)
+	}
+
+	b, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if args := strings.Fields(string(b)); !reflect.DeepEqual(args, []string{"-o", "json", "--follow", "-n", "0", "--after-cursor", "c1"}) {
+		t.Errorf("journalctl args = %q", args)
+	}
+}
+
+// Each kind of start position becomes the journalctl arguments that resume
+// in the right place, so a restart neither skips nor repeats entries.
+func TestStreamJournalctlArgs(t *testing.T) {
+	tests := []struct {
+		name string
+		pos  Position
+		want []string
+	}{
+		{"cursor", Position{Cursor: "c1"}, []string{"-o", "json", "--follow", "-n", "0", "--after-cursor", "c1"}},
+		{"since", Position{Since: time.Unix(1700000000, 500)}, []string{"-o", "json", "--follow", "--since", "@1700000000"}},
+		{"tail", Position{}, []string{"-o", "json", "--follow", "-n", "0"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			argsFile := fakeJournalctl(t)
+			if err := Stream(context.Background(), tt.pos, func(Entry) error { return nil }); err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			b, err := os.ReadFile(argsFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if args := strings.Fields(string(b)); !reflect.DeepEqual(args, tt.want) {
+				t.Errorf("args = %q, want %q", args, tt.want)
+			}
+		})
 	}
 }
