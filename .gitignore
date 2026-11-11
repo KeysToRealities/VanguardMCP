@@ -6,3 +6,7 @@
 # Python
 .venv/
 __pycache__/
+
+# Deploy bundle build output
+/deploy/bin/
+/collector/vanguard
