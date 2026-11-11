@@ -1,0 +1,36 @@
+# CodeDeploy recipe for the VanGuardMCP collector on EC2.
+# The bundle is this deploy/ folder, zipped by `aws deploy push`.
+# bin/vanguard is built into it before each push and is not committed.
+#
+# The vanguard user and /etc/systemd/system/vanguard.service already exist on
+# the server (phase 2). A deployment only replaces the binary and restarts it.
+version: 0.0
+os: linux
+files:
+  - source: bin/vanguard
+    destination: /opt/vanguard
+file_exists_behavior: OVERWRITE
+hooks:
+  # Runs the PREVIOUS revision's stop.sh; skipped on the first deployment.
+  ApplicationStop:
+    - location: scripts/stop.sh
+      timeout: 60
+      runas: root
+  # Runs this revision's stop.sh on every deployment, including the first,
+  # so the running binary is never overwritten in place ("Text file busy").
+  BeforeInstall:
+    - location: scripts/stop.sh
+      timeout: 60
+      runas: root
+  AfterInstall:
+    - location: scripts/after_install.sh
+      timeout: 60
+      runas: root
+  ApplicationStart:
+    - location: scripts/start.sh
+      timeout: 60
+      runas: root
+  ValidateService:
+    - location: scripts/validate.sh
+      timeout: 120
+      runas: root
