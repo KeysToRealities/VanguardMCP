@@ -45,8 +45,8 @@ def make_db(tmp_path: Path) -> Callable[..., Path]:
         for inc in incidents or []:
             at = micros(inc["at"])
             conn.execute(
-                "INSERT INTO incidents (start_time, end_time, kind, unit, summary, details)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO incidents (start_time, end_time, kind, unit, summary, details, report)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     at,
                     at,
@@ -54,6 +54,7 @@ def make_db(tmp_path: Path) -> Callable[..., Path]:
                     inc.get("unit", ""),
                     inc["summary"],
                     json.dumps(inc["details"]) if inc.get("details") else "",
+                    inc.get("report", ""),
                 ),
             )
         for line in logs or []:

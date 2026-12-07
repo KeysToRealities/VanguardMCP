@@ -29,7 +29,13 @@ GDM = {
         'gdm.service failed; result exit-code, exit status 1/FAILURE. Last output: "Gdm: '
         'Failed to list cached users: GDBus.Error:org.freedesktop.DBus.Error.NoReply"'
     ),
-    "details": {"exit_status": "1/FAILURE", "result": "exit-code", "last_output": "Gdm: …"},
+    "details": {
+        "exit_status": "1/FAILURE",
+        "result": "exit-code",
+        "last_output": (
+            "Gdm: Failed to list cached users: GDBus.Error:org.freedesktop.DBus.Error.NoReply"
+        ),
+    },
 }
 
 
@@ -262,3 +268,50 @@ def test_narrow_filter_with_common_word_falls_back_and_stays_complete(make_db, m
     out = run(make_db, [], logs, text="tick", severity="error", since="1d")
     assert out.startswith('1 log line at error or worse containing "tick"')
     assert "tick failed badly" in out
+
+
+# --- one incident ----------------------------------------------------------
+
+REPORT = "\n".join(
+    ["python3 invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=0"]
+    + [f"Call Trace frame {i}" for i in range(150)]
+    + ["memory: usage 524288kB, limit 524288kB, failcnt 18"]
+)
+
+
+def test_incident_in_full(make_db):
+    linked = [
+        log(12.1, "worker: allocating batch 4812", 6, "worker.service", incident=1),
+        log(12, "worker.service: A process of this unit has been killed by the OOM killer.",
+            5, "init.scope", incident=1),
+        log(11, "unrelated line", 6, "worker.service"),
+    ]  # fmt: skip
+    out = run(make_db, [{**at(12, OOM), "report": REPORT}], linked, incident=1)
+    assert out.startswith("Incident #1 · oom_kill · worker.service")
+    assert "512 MB memory limit" in out and "memory usage kb 523264" in out
+    body = out.split("Log lines (2, oldest first):")[1]
+    assert body.index("allocating batch") < body.index("killed by the OOM killer")
+    assert "init.scope:" in body and "unrelated line" not in out
+    assert "Folded report (152 lines):" in out and "invoked oom-killer" in out
+    assert "Call Trace frame 118" in out and "Call Trace frame 119" not in out
+    assert "(… 32 more report lines not shown.)" in out
+
+
+def test_incident_without_lines_or_report(make_db):
+    out = run(make_db, [at(5, GDM)], incident=1)
+    assert "No log lines are linked" in out and "Folded report" not in out
+    assert "Details:" not in out  # every GDM detail is already in its summary
+
+
+def test_missing_incident_explains_retention(make_db):
+    out = run(make_db, [at(5, GDM)], incident=99)
+    assert out.startswith("No incident #99") and "7 days" in out
+
+
+def test_incident_with_search_filters_is_explained(make_db):
+    with pytest.raises(query.BadQuery, match="incident shows one incident"):
+        run(make_db, [at(5, GDM)], incident=1, text="gdm")
+
+
+def test_incident_list_points_to_drill_down(make_db):
+    assert "query_logs(incident=<number>)" in run(make_db, [at(5, GDM)])
