@@ -85,7 +85,8 @@ def query_logs(
     """Find out why a program crashed, was killed, or won't start.
 
     By default returns incidents, newest first: out-of-memory kills,
-    segfaults, core dumps and failed systemd services, each with a one-line
+    segfaults, core dumps, failed systemd services and unclean shutdowns
+    (the machine crashed, froze or lost power), each with a one-line
     summary of what happened (the memory limit it hit, its exit status, its
     last output). Repeats of the same failure are grouped. When there are no
     incidents, it returns the recent warnings and errors instead.
@@ -97,12 +98,12 @@ def query_logs(
     log lines linked to it, and the kernel report folded into it.
 
     Args:
-        since: How far back to look: "30m", "6h", "2d", "1w", or a local time
-            such as "2026-12-07 14:00".
+        since: How far back to look: "30m", "6h", "2d", "1w", "boot" for since
+            the machine last started, or a local time such as "2026-12-07 14:00".
         until: End of the window, in the same forms; empty means now.
         service: Only this systemd unit, e.g. "myapp.service" or "myapp".
-        kind: Incidents of one kind only: oom_kill, segfault, core_dump or
-            service_failed.
+        kind: Incidents of one kind only: oom_kill, segfault, core_dump,
+            service_failed or unclean_shutdown.
         severity: Log lines at this level or worse: error, warning, notice,
             info (default) or debug.
         text: Log lines containing all of these words.

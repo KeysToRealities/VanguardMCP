@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 
 from mcp_server.db import ago, describe_time
 
-KINDS = ("oom_kill", "segfault", "core_dump", "service_failed")
+KINDS = ("oom_kill", "segfault", "core_dump", "service_failed", "unclean_shutdown")
 
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 200
@@ -36,7 +36,23 @@ _UNITS = {"m": "minutes", "min": "minutes", "h": "hours", "d": "days", "w": "wee
 _ABSOLUTE = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d")
 
 
-def parse_time(value: str, now: datetime) -> datetime:
+def boot_start(conn: sqlite3.Connection) -> datetime:
+    """When the running boot began: its first stored entry (boots table)."""
+    try:
+        row = conn.execute(
+            "SELECT first_time FROM boots ORDER BY first_time DESC LIMIT 1"
+        ).fetchone()
+    except sqlite3.OperationalError:  # no boots table: a collector from before boot tracking
+        raise BadQuery(
+            'since="boot" needs a collector with boot tracking (schema version 4). '
+            'Rebuild and restart the collector, or use a time window such as "6h".'
+        ) from None
+    if row is None:
+        raise BadQuery('No boot is recorded yet. Use a time window such as "6h".')
+    return _from_micros(row[0])
+
+
+def parse_time(value: str, now: datetime, conn: sqlite3.Connection | None = None) -> datetime:
     """ "30m", "6h", "2d", "1w" back from now, or a local date/time.
 
     Absolute times are read in the machine's local time zone, which is how a
@@ -45,11 +61,8 @@ def parse_time(value: str, now: datetime) -> datetime:
     value = value.strip()
     if m := _RELATIVE.match(value):
         return now - timedelta(**{_UNITS[m.group(2).lower()]: int(m.group(1))})
-    if value.lower() == "boot":
-        raise BadQuery(
-            'since="boot" needs boot tracking, which the collector doesn\'t record yet. '
-            'Use a time window such as "6h" instead.'
-        )
+    if value.lower() == "boot" and conn is not None:
+        return boot_start(conn)
     for fmt in _ABSOLUTE:
         try:
             return datetime.strptime(value, fmt).astimezone()
@@ -57,13 +70,16 @@ def parse_time(value: str, now: datetime) -> datetime:
             continue
     raise BadQuery(
         f'Can\'t read the time "{value}". Use a window back from now ("30m", "6h", "2d", '
-        '"1w") or a local date and time ("2026-12-07 14:00" or "2026-12-07").'
+        '"1w"), "boot" for since the last restart, or a local date and time '
+        '("2026-12-07 14:00" or "2026-12-07").'
     )
 
 
-def window(since: str, until: str, now: datetime) -> tuple[datetime, datetime]:
-    start = parse_time(since, now)
-    end = parse_time(until, now) if until.strip() else now
+def window(
+    since: str, until: str, now: datetime, conn: sqlite3.Connection | None = None
+) -> tuple[datetime, datetime]:
+    start = parse_time(since, now, conn)
+    end = parse_time(until, now, conn) if until.strip() else now
     if start >= end:
         raise BadQuery(f'since ("{since}") must be before until ("{until or "now"}").')
     return start, end
@@ -80,6 +96,10 @@ class Incident:
     unit: str
     summary: str
     details: dict[str, str] = field(default_factory=dict)
+
+
+def _no_unit(kind: str) -> str:
+    return "whole machine" if kind == "unclean_shutdown" else "no unit"
 
 
 def _micros(t: datetime) -> int:
@@ -193,7 +213,7 @@ def format_incidents(incidents: list[Incident], total: int, start: datetime, now
     any_cut = False
     for group in _group(incidents):
         latest = group[0]
-        unit = latest.unit or "no unit"
+        unit = latest.unit or _no_unit(latest.kind)
         lines.append("")
         if len(group) == 1:
             lines.append(
@@ -437,7 +457,8 @@ def show_incident(conn: sqlite3.Connection, incident_id: int, now: datetime) -> 
             "(7 days by default). Run query_logs without incident to list recent ones."
         )
     start, end = _from_micros(row[1]), _from_micros(row[2])
-    out = [f"Incident #{row[0]} · {row[3]} · {row[4] or 'no unit'} · {describe_time(start, now)}"]
+    unit = row[4] or _no_unit(row[3])
+    out = [f"Incident #{row[0]} · {row[3]} · {unit} · {describe_time(start, now)}"]
     if end - start >= timedelta(seconds=1):
         out[0] += f", lasting {int((end - start).total_seconds())} s"
     out.append(row[5])
@@ -524,7 +545,7 @@ def query_logs(
     max_sev = parse_severity(severity) if severity.strip() else SEVERITIES["info"]
     if text.strip():
         fts_query(text)  # reject a search with no words before querying
-    start, end = window(since, until, now)
+    start, end = window(since, until, now, conn)
 
     if lines:
         found, more = find_lines(conn, start, end, max_sev, service, text, limit)
