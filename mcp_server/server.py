@@ -8,7 +8,10 @@ Register it with Claude Code with the command in COMMANDS.md ("MCP server").
 
 from __future__ import annotations
 
+import sqlite3
 import sys
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 # Allow running as a script (python mcp_server/server.py) as well as -m.
@@ -19,7 +22,7 @@ if __package__ in (None, ""):
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
-from mcp_server import db
+from mcp_server import db, query
 
 INSTRUCTIONS = """\
 VanGuardMCP holds this machine's system logs: the kernel and every systemd
@@ -44,39 +47,58 @@ READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 server = MCPServer("vanguard", instructions=INSTRUCTIONS)
 
 
-def _answer(body: str) -> str:
-    """Open the database, prepend any freshness warnings, and return text.
+def _answer(body: Callable[[sqlite3.Connection, datetime], str]) -> str:
+    """Open the database, run body, and put any freshness warnings first.
 
     Each call opens its own connection, so a database created after the
     server started is picked up, and nothing stays locked between calls.
+    A mistake in the arguments comes back as text the agent can act on.
     """
     try:
         conn = db.connect()
     except db.DatabaseUnavailable as e:
         return str(e)
+    now = datetime.now(UTC)
     try:
-        warnings = db.freshness(conn).warnings
+        warnings = db.freshness(conn, now).warnings
+        try:
+            text = body(conn, now)
+        except query.BadQuery as e:
+            text = str(e)
     finally:
         conn.close()
-    return "\n".join([*warnings, body])
+    return "\n".join([*warnings, text])
 
 
 NOT_YET = "This tool is being built (Sprint 3); it can't return log data yet."
 
 
 @server.tool(annotations=READ_ONLY)
-def query_logs(since: str = "24h", service: str = "") -> str:
-    """Search the machine's stored failures and logs.
+def query_logs(
+    since: str = "24h",
+    until: str = "",
+    service: str = "",
+    kind: str = "",
+    limit: int = query.DEFAULT_LIMIT,
+) -> str:
+    """Find out why a program crashed, was killed, or won't start.
 
-    Returns incidents (OOM kills, segfaults, core dumps, failed services) by
-    default. Use it to find out why a program crashed, was killed, or won't
-    start.
+    Returns incidents, newest first: out-of-memory kills, segfaults, core
+    dumps and failed systemd services, each with a one-line summary of what
+    happened (e.g. the memory limit it hit, its exit status, its last output).
+    Repeats of the same failure are grouped.
 
     Args:
-        since: How far back to look: "30m", "6h", or "2026-12-07 14:00".
-        service: Only this systemd unit, e.g. "myapp.service".
+        since: How far back to look: "30m", "6h", "2d", "1w", or a local time
+            such as "2026-12-07 14:00".
+        until: End of the window, in the same forms; empty means now.
+        service: Only this systemd unit, e.g. "myapp.service" or "myapp".
+        kind: Only one kind: oom_kill, segfault, core_dump or service_failed.
+        limit: Maximum incidents to return (1-200).
     """
-    return _answer(NOT_YET)
+    return _answer(
+        lambda conn, now: query.query_logs(conn, now, since, until, service, kind, limit)
+    )
 
 
 @server.tool(annotations=READ_ONLY)
@@ -89,7 +111,7 @@ def tail_logs(count: int = 50, service: str = "") -> str:
         count: How many of the newest lines (up to 500).
         service: Only this systemd unit, e.g. "myapp.service".
     """
-    return _answer(NOT_YET)
+    return _answer(lambda conn, now: NOT_YET)
 
 
 def main() -> None:

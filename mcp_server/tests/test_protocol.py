@@ -53,3 +53,32 @@ def test_tool_adds_heartbeat_warning(make_db):
 
     result = run_client(make_db(state={}), calls)
     assert "never recorded a heartbeat" in text_of(result)
+
+
+def test_query_logs_returns_incidents(make_db):
+    from datetime import UTC, datetime, timedelta
+
+    db_path = make_db(
+        state={"heartbeat_at": datetime.now(UTC)},
+        incidents=[
+            {
+                "at": datetime.now(UTC) - timedelta(minutes=3),
+                "kind": "oom_kill",
+                "unit": "worker.service",
+                "summary": "worker.service: python3 was killed for running out of memory.",
+            }
+        ],
+    )
+
+    async def calls(client):
+        return await client.call_tool("query_logs", {"since": "1h", "service": "worker"})
+
+    out = text_of(run_client(db_path, calls))
+    assert "Incident #1 · oom_kill · worker.service" in out and "3 min ago" in out
+
+
+def test_query_logs_bad_argument_is_text_not_a_crash(make_db):
+    async def calls(client):
+        return await client.call_tool("query_logs", {"since": "yesterday"})
+
+    assert "Can't read the time" in text_of(run_client(make_db(), calls))
