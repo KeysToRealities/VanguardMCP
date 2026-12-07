@@ -51,10 +51,62 @@ func main() {
 		log.Printf("patterns: updated %d stored rows to rules v%s", n, patterns.Version)
 	}
 
+	backfillBoots(ctx, s)
+
 	go cleanup.Run(ctx, s, *retention, *cleanupInterval, 500)
 
 	runJournald(ctx, s)
 	log.Println("collector shut down")
+}
+
+// backfillBoots tags rows stored before boot tracking with their boot. It
+// runs before streaming, does nothing once every row is tagged, and only
+// logs on failure: rows stay untagged and the next start tries again.
+func backfillBoots(ctx context.Context, s *store.Store) {
+	boots, err := journald.ListBoots(ctx)
+	if err != nil {
+		log.Printf("boots: can't list boots, older rows stay untagged for now: %v", err)
+		return
+	}
+	ranges := make([]store.BootRange, len(boots))
+	for i, b := range boots {
+		ranges[i] = store.BootRange{ID: b.ID, First: b.First, Last: b.Last}
+	}
+	if n, err := s.BackfillBoots(ranges); err != nil {
+		log.Printf("boots: tagging older rows failed, will retry on next start: %v", err)
+	} else if n > 0 {
+		log.Printf("boots: tagged %d older rows with their boot", n)
+	}
+	judgeEndedBoots(ctx, s)
+}
+
+// bootEndingLines is how many of an ended boot's last lines are read from
+// journald to judge it; an unclean one keeps them as its incident's report.
+const bootEndingLines = 20
+
+// judgeEndedBoots decides how each boot that has ended (a later one has
+// started) finished, from journald's record of its last lines. A boot whose
+// lines can't be read right now stays unjudged and is retried next time.
+func judgeEndedBoots(ctx context.Context, s *store.Store) {
+	ids, err := s.EndedBoots()
+	if err != nil {
+		log.Printf("boots: can't list ended boots: %v", err)
+		return
+	}
+	for _, id := range ids {
+		entries, err := journald.BootEnding(ctx, id, bootEndingLines)
+		if err != nil && !errors.Is(err, journald.ErrBootGone) {
+			log.Printf("boots: can't read how boot %s ended, will retry: %v", id, err)
+			continue
+		}
+		ending := make([]store.EndingLine, len(entries))
+		for i, e := range entries {
+			ending[i] = store.EndingLine{Time: e.Time, Unit: e.Unit, Message: e.Message}
+		}
+		if err := s.JudgeBoot(id, ending); err != nil {
+			log.Printf("boots: recording how boot %s ended failed, will retry: %v", id, err)
+		}
+	}
 }
 
 // validateFlags rejects non-positive durations before the database is
@@ -237,6 +289,11 @@ func writeJournaldBatches(ctx context.Context, s *store.Store, in <-chan journal
 	// The heartbeat is written from this loop, not its own goroutine, so a
 	// writer stuck retrying a failed batch also stops the heartbeat and the
 	// MCP server sees the data is going stale.
+	// A new boot ID in the stream means the previous boot has ended; it is
+	// judged on the next tick, after the batch holding the new boot is stored.
+	var bootID string
+	var seenBoots, lastJudged int
+
 	var kernel kernelTracker
 	if t, err := s.ReadTimeState(store.LastKernelKey); err != nil {
 		log.Printf("heartbeat: can't read last kernel entry time, starting fresh: %v", err)
@@ -291,10 +348,15 @@ func writeJournaldBatches(ctx context.Context, s *store.Store, in <-chan journal
 				Source:   e.Source,
 				Unit:     e.Unit,
 				Message:  e.Message,
+				BootID:   e.BootID,
 			}
 			le.Pattern, le.Details = patterns.Detect(le.Source, le.Unit, le.Message)
 			batch = append(batch, le)
 			kernel.see(e.Source, e.Time)
+			if e.BootID != "" && e.BootID != bootID {
+				bootID = e.BootID
+				seenBoots++
+			}
 			cursor = e.Cursor
 			if len(batch) >= journaldBatchSize {
 				flush()
@@ -302,6 +364,10 @@ func writeJournaldBatches(ctx context.Context, s *store.Store, in <-chan journal
 		case <-ticker.C:
 			flush()
 			linkSettled()
+			if seenBoots != lastJudged && len(batch) == 0 { // the new boot is stored
+				judgeEndedBoots(ctx, s)
+				lastJudged = seenBoots
+			}
 		case <-hb.C:
 			beat()
 		}

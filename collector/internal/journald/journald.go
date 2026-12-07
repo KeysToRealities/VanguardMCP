@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +25,7 @@ type Entry struct {
 	Source   string
 	Unit     string // systemd unit, empty for entries without one (e.g. kernel)
 	Message  string
+	BootID   string // journald's _BOOT_ID: which boot of the machine logged it
 	Cursor   string // opaque resume position; persist and pass back into Stream after a restart
 }
 
@@ -37,6 +39,7 @@ type rawEntry struct {
 	Unit              field `json:"_SYSTEMD_UNIT"`
 	UserUnit          field `json:"_SYSTEMD_USER_UNIT"`
 	Transport         field `json:"_TRANSPORT"`
+	BootID            field `json:"_BOOT_ID"`
 }
 
 // field decodes one journald field. Journald fields are byte strings, and
@@ -189,6 +192,85 @@ func normalize(raw rawEntry) (Entry, bool) {
 		Source:   source,
 		Unit:     unit,
 		Message:  msg,
+		BootID:   string(raw.BootID),
 		Cursor:   string(raw.Cursor),
 	}, true
+}
+
+// Boot is one boot of the machine as journald records it: its ID and the
+// times of its first and last journal entries.
+type Boot struct {
+	ID    string
+	First time.Time
+	Last  time.Time
+}
+
+// ListBoots returns the boots journald still has entries for, oldest first.
+// The last one is the boot the machine is running now.
+func ListBoots(ctx context.Context) ([]Boot, error) {
+	out, err := exec.CommandContext(ctx, journalctlPath, "--list-boots", "-o", "json").Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return nil, fmt.Errorf("journalctl --list-boots: %w: %s", err, bytes.TrimSpace(exit.Stderr))
+		}
+		return nil, fmt.Errorf("journalctl --list-boots: %w", err)
+	}
+	return parseBoots(out)
+}
+
+// ErrBootGone means journald no longer has entries for a boot (it was
+// vacuumed), so how that boot ended can't be known.
+var ErrBootGone = errors.New("journald has no entries for that boot")
+
+// BootEnding returns a boot's last n journal entries, oldest first, as
+// journald has them. Reading them from journald rather than from what was
+// stored matters: resuming from a cursor near the end of a boot, journalctl
+// jumps to the next boot and skips the old one's last lines, which are the
+// shutdown lines that tell a clean shutdown from a crash.
+func BootEnding(ctx context.Context, bootID string, n int) ([]Entry, error) {
+	cmd := exec.CommandContext(ctx, journalctlPath, "-b", bootID, "-n", strconv.Itoa(n), "-o", "json", "--no-pager")
+	out, err := cmd.Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			if bytes.Contains(exit.Stderr, []byte("No journal boot entry found")) {
+				return nil, ErrBootGone
+			}
+			return nil, fmt.Errorf("journalctl -b %s: %w: %s", bootID, err, bytes.TrimSpace(exit.Stderr))
+		}
+		return nil, fmt.Errorf("journalctl -b %s: %w", bootID, err)
+	}
+	var entries []Entry
+	for _, line := range bytes.Split(out, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var raw rawEntry
+		if err := json.Unmarshal(line, &raw); err != nil {
+			continue // same as Stream: one unreadable line doesn't lose the rest
+		}
+		if e, ok := normalize(raw); ok {
+			entries = append(entries, e)
+		}
+	}
+	return entries, nil
+}
+
+func parseBoots(out []byte) ([]Boot, error) {
+	var raw []struct {
+		Index int    `json:"index"`
+		ID    string `json:"boot_id"`
+		First int64  `json:"first_entry"`
+		Last  int64  `json:"last_entry"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return nil, fmt.Errorf("parse journalctl --list-boots: %w", err)
+	}
+	sort.Slice(raw, func(i, j int) bool { return raw[i].Index < raw[j].Index })
+	boots := make([]Boot, 0, len(raw))
+	for _, b := range raw {
+		boots = append(boots, Boot{ID: b.ID, First: time.UnixMicro(b.First), Last: time.UnixMicro(b.Last)})
+	}
+	return boots, nil
 }
