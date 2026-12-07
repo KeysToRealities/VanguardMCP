@@ -80,6 +80,34 @@ const (
 	journaldFlushInterval = time.Second
 )
 
+// heartbeatInterval is how often the collector records that it's alive. The
+// MCP server warns when the heartbeat is over 2 minutes old, so this leaves
+// room for a few slow or failed writes before a running collector looks down.
+const heartbeatInterval = 30 * time.Second
+
+// kernelTracker remembers the time of the newest kernel entry that has been
+// committed to the store. Entries count only once their batch is written: a
+// batch abandoned at shutdown is read again on the next start, so the
+// heartbeat must not claim it was stored.
+type kernelTracker struct {
+	pending   time.Time // newest kernel entry in the batch being built
+	committed time.Time // newest kernel entry known to be stored
+}
+
+func (k *kernelTracker) see(source string, t time.Time) {
+	if source == "kernel" && t.After(k.pending) {
+		k.pending = t
+	}
+}
+
+// batchCommitted is called after a successful write of the current batch.
+func (k *kernelTracker) batchCommitted() {
+	if k.pending.After(k.committed) {
+		k.committed = k.pending
+	}
+	k.pending = time.Time{}
+}
+
 // incidentSettle is how far incident linking runs behind the writer. The
 // kernel and systemd log all the lines of one failure within a fraction of
 // a second, so after this long they're all stored and can be grouped.
@@ -206,6 +234,24 @@ func writeJournaldBatches(ctx context.Context, s *store.Store, in <-chan journal
 	}
 	markStored()
 
+	// The heartbeat is written from this loop, not its own goroutine, so a
+	// writer stuck retrying a failed batch also stops the heartbeat and the
+	// MCP server sees the data is going stale.
+	var kernel kernelTracker
+	if t, err := s.ReadTimeState(store.LastKernelKey); err != nil {
+		log.Printf("heartbeat: can't read last kernel entry time, starting fresh: %v", err)
+	} else {
+		kernel.committed = t // so a restart doesn't reset it to "never"
+	}
+	beat := func() {
+		if err := s.WriteHeartbeat(time.Now(), kernel.committed); err != nil {
+			log.Printf("heartbeat: write failed: %v", err)
+		}
+	}
+	beat()
+	hb := time.NewTicker(heartbeatInterval)
+	defer hb.Stop()
+
 	// flush retries a failed write rather than dropping the batch. While it
 	// retries, nothing drains in, so followJournald blocks and journalctl
 	// pauses: memory stays bounded and no entries are skipped. If shutdown
@@ -216,6 +262,7 @@ func writeJournaldBatches(ctx context.Context, s *store.Store, in <-chan journal
 			err := s.InsertBatch(batch, journaldCursorKey, cursor)
 			if err == nil {
 				batch = batch[:0]
+				kernel.batchCommitted()
 				markStored()
 				return
 			}
@@ -247,6 +294,7 @@ func writeJournaldBatches(ctx context.Context, s *store.Store, in <-chan journal
 			}
 			le.Pattern, le.Details = patterns.Detect(le.Source, le.Unit, le.Message)
 			batch = append(batch, le)
+			kernel.see(e.Source, e.Time)
 			cursor = e.Cursor
 			if len(batch) >= journaldBatchSize {
 				flush()
@@ -254,6 +302,8 @@ func writeJournaldBatches(ctx context.Context, s *store.Store, in <-chan journal
 		case <-ticker.C:
 			flush()
 			linkSettled()
+		case <-hb.C:
+			beat()
 		}
 	}
 }

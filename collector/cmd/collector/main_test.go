@@ -24,3 +24,38 @@ func TestValidateFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestKernelTracker(t *testing.T) {
+	t0 := time.UnixMicro(1_760_000_000_000_000)
+	var k kernelTracker
+
+	k.see("journald", t0.Add(time.Hour))
+	k.see("kernel", t0)
+	if !k.committed.IsZero() {
+		t.Fatalf("committed = %v before any batch was written, want zero", k.committed)
+	}
+	k.batchCommitted()
+	if !k.committed.Equal(t0) {
+		t.Fatalf("committed = %v, want %v (only kernel entries count)", k.committed, t0)
+	}
+
+	// A batch with no kernel entries must not move or clear it.
+	k.see("journald", t0.Add(2*time.Hour))
+	k.batchCommitted()
+	if !k.committed.Equal(t0) {
+		t.Fatalf("committed = %v after a non-kernel batch, want %v", k.committed, t0)
+	}
+
+	// An out-of-order older kernel entry must not move it backwards.
+	k.see("kernel", t0.Add(-time.Minute))
+	k.batchCommitted()
+	if !k.committed.Equal(t0) {
+		t.Fatalf("committed = %v after an older kernel entry, want %v", k.committed, t0)
+	}
+
+	// A kernel entry in a batch that is never written doesn't count.
+	k.see("kernel", t0.Add(time.Minute))
+	if !k.committed.Equal(t0) {
+		t.Fatalf("committed = %v with the batch still pending, want %v", k.committed, t0)
+	}
+}
