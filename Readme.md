@@ -27,24 +27,6 @@ can read while the collector keeps writing; the server can never change it.
 Developer ──asks──▶ Claude Code ──stdio──▶ MCP server ──read-only──▶ SQLite ◀──writes── Collector ◀── journald
 ```
 
-### Status
-
-| Component | State |
-|---|---|
-| SQLite storage (indexes, full-text search) | Done |
-| journald streaming with resume cursor | Done |
-| Retention cleanup | Done |
-| Kernel messages (through journald) | Done |
-| Failure pattern recognition | Done |
-| Recovery from a corrupted resume cursor | Done |
-| Incident linking (failures grouped, service attached) | Done |
-| systemd unit for the collector | Done |
-| Collector heartbeat (freshness warnings) | Done |
-| Boot tracking and unclean-shutdown detection | Done |
-| Python MCP server: `query_logs`, `tail_logs` | Done |
-| CI (GitHub Actions) with branch protection | Done |
-| Deploy to AWS (CodeDeploy) | Collector bundle only; deferred |
-
 ### Recognized failures
 
 Each log row has a `pattern` column naming the failure it shows, if any, and
