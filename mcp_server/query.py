@@ -555,3 +555,56 @@ def query_logs(
         )
     what = _describe_filters(warn, service, "")
     return none + "\n\n" + format_lines(found, more, start, now, what)
+
+
+# --- tail_logs -------------------------------------------------------------
+
+DEFAULT_TAIL = 50
+MAX_TAIL = 500
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def tail_logs(
+    conn: sqlite3.Connection,
+    now: datetime,
+    count: int = DEFAULT_TAIL,
+    service: str = "",
+    severity: str = "",
+) -> str:
+    """The newest lines, oldest to newest, with any failures in that span first.
+
+    No time window: the newest count lines, however old. Each severity level
+    is read newest first from its index and stops after count rows, so this
+    costs the same on a quiet machine and a busy one.
+    """
+    if not 1 <= count <= MAX_TAIL:
+        raise BadQuery(f"count must be between 1 and {MAX_TAIL}.")
+    max_sev = parse_severity(severity) if severity.strip() else SEVERITIES["info"]
+    units = unit_names(service)
+    # Up to a day ahead, in case a line was stamped by a clock running fast.
+    rows = _find_by_severity(conn, _EPOCH, now + timedelta(days=1), max_sev, units, "", count)
+    found, _ = _to_lines(rows, count)
+    what = _describe_filters(max_sev, service, "")
+    if not found:
+        return f"No log lines {what} are stored yet."
+    found.reverse()  # oldest first, like a terminal's tail
+
+    out: list[str] = []
+    span_start = found[0].time
+    incidents, total = find_incidents(conn, span_start, now, service, "", DEFAULT_LIMIT)
+    if incidents:
+        out += [format_incidents(incidents, total, span_start, now), ""]
+
+    first, last = found[0].time.astimezone(), found[-1].time.astimezone()
+    out.append(
+        f"Last {len(found)} log line{'s' if len(found) != 1 else ''} {what}, oldest first "
+        f"({describe_time(first, now)} to {last:%H:%M:%S}):"
+    )
+    any_cut = False
+    for line in found:
+        text, cut = format_line(line, now)
+        out.append(text)
+        any_cut |= cut
+    if any_cut:
+        out.append("Some long lines were shortened (…).")
+    return "\n".join(out)

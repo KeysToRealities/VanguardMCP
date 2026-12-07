@@ -95,6 +95,37 @@ CASES = {
 }
 
 
+TAIL_CASES = {
+    "tail, defaults": dict(),
+    "tail 500": dict(count=500),
+    "tail, quiet service": dict(service="quiet.service"),
+    "tail, crit only": dict(severity="crit"),
+}
+
+
+@pytest.mark.parametrize("case", TAIL_CASES)
+def test_tail_is_fast(big_db, case):
+    conn = db.connect(big_db)
+    try:
+        query.tail_logs(conn, NOW, **TAIL_CASES[case])
+        best = (
+            min(
+                (
+                    lambda t0: (
+                        query.tail_logs(conn, NOW, **TAIL_CASES[case]),
+                        time.perf_counter() - t0,
+                    )
+                )(time.perf_counter())[1]
+                for _ in range(3)
+            )
+            * 1000
+        )
+    finally:
+        conn.close()
+    print(f"\n  {case:<28} {best:7.1f} ms")
+    assert best < BUDGET_MS, f"{case}: {best:.1f} ms"
+
+
 @pytest.mark.parametrize("case", CASES)
 def test_every_filter_combination_is_fast(big_db, case):
     conn = db.connect(big_db)
