@@ -82,3 +82,20 @@ def test_query_logs_bad_argument_is_text_not_a_crash(make_db):
         return await client.call_tool("query_logs", {"since": "yesterday"})
 
     assert "Can't read the time" in text_of(run_client(make_db(), calls))
+
+
+def test_query_logs_incident_over_the_protocol(make_db):
+    from datetime import UTC, datetime
+
+    db_path = make_db(
+        incidents=[
+            {"at": datetime.now(UTC), "kind": "segfault", "unit": "app.service",
+             "summary": "app.service: app crashed with a segfault.", "report": "Code: 48 8b 07"}
+        ]
+    )  # fmt: skip
+
+    async def calls(client):
+        return await client.call_tool("query_logs", {"incident": 1})
+
+    out = text_of(run_client(db_path, calls))
+    assert "Incident #1 · segfault · app.service" in out and "Code: 48 8b 07" in out

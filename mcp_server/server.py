@@ -83,6 +83,7 @@ def query_logs(
     text: str = "",
     lines: bool = False,
     limit: int = query.DEFAULT_LIMIT,
+    incident: int | None = None,
 ) -> str:
     """Find out why a program crashed, was killed, or won't start.
 
@@ -94,6 +95,9 @@ def query_logs(
 
     Set lines=True, severity or text to search the raw log lines instead, e.g.
     text="address already in use" or severity="error" for one service.
+
+    Set incident to an incident's number to see it in full: every detail, the
+    log lines linked to it, and the kernel report folded into it.
 
     Args:
         since: How far back to look: "30m", "6h", "2d", "1w", or a local time
@@ -107,10 +111,12 @@ def query_logs(
         text: Log lines containing all of these words.
         lines: Return log lines instead of incidents.
         limit: Maximum incidents or lines to return (1-200).
+        incident: One incident's number, from an earlier answer; the other
+            arguments are then not used.
     """
     return _answer(
         lambda conn, now: query.query_logs(
-            conn, now, since, until, service, kind, severity, text, lines, limit
+            conn, now, since, until, service, kind, severity, text, lines, limit, incident
         )
     )
 

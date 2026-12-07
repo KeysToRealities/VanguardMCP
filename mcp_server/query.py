@@ -218,6 +218,8 @@ def format_incidents(incidents: list[Incident], total: int, start: datetime, now
     if any_cut:
         lines.append("")
         lines.append("Some long text was shortened (…).")
+    lines.append("")
+    lines.append("For one incident's log lines and kernel report: query_logs(incident=<number>).")
     return "\n".join(lines)
 
 
@@ -410,6 +412,80 @@ def _describe_filters(severity: int, service: str, text: str) -> str:
     return " ".join(parts)
 
 
+# --- one incident ----------------------------------------------------------
+
+INCIDENT_LINES_MAX = 100
+REPORT_LINES_MAX = 120
+
+
+def show_incident(conn: sqlite3.Connection, incident_id: int, now: datetime) -> str:
+    """One incident in full: summary, every detail, its lines and its report.
+
+    The linked lines are the rows the collector kept and pointed at the
+    incident (logs.incident_id, indexed): systemd's lines about the unit and
+    the service's own last output. The report is what it folded away instead
+    of keeping as rows, such as the kernel's ~110-line OOM report.
+    """
+    row = conn.execute(
+        "SELECT id, start_time, end_time, kind, unit, summary, details, report"
+        " FROM incidents WHERE id = ?",
+        (incident_id,),
+    ).fetchone()
+    if row is None:
+        return (
+            f"No incident #{incident_id}. It may be older than the collector keeps "
+            "(7 days by default). Run query_logs without incident to list recent ones."
+        )
+    start, end = _from_micros(row[1]), _from_micros(row[2])
+    out = [f"Incident #{row[0]} · {row[3]} · {row[4] or 'no unit'} · {describe_time(start, now)}"]
+    if end - start >= timedelta(seconds=1):
+        out[0] += f", lasting {int((end - start).total_seconds())} s"
+    out.append(row[5])
+
+    try:
+        details = json.loads(row[6]) if row[6] else {}
+    except json.JSONDecodeError:
+        details = {}
+    # Every fact, unshortened, except those the summary already states.
+    shown = {
+        k: v
+        for k, v in details.items()
+        if k not in ("unit", "context_lines") and str(v) not in row[5]
+    }
+    if shown:
+        out.append(
+            "Details: " + ", ".join(f"{k.replace('_', ' ')} {shown[k]}" for k in sorted(shown))
+        )
+
+    linked = conn.execute(
+        f"SELECT {_COLUMNS} FROM logs WHERE incident_id = ? ORDER BY time, id LIMIT ?",
+        (incident_id, INCIDENT_LINES_MAX + 1),
+    ).fetchall()
+    out.append("")
+    if linked:
+        out.append(f"Log lines ({min(len(linked), INCIDENT_LINES_MAX)}, oldest first):")
+        any_cut = False
+        for r in linked[:INCIDENT_LINES_MAX]:
+            text, cut = format_line(Line(r[0], _from_micros(r[1]), r[2], r[3], r[4], 0), now)
+            out.append(text)
+            any_cut |= cut
+        if len(linked) > INCIDENT_LINES_MAX:
+            out.append(f"(Only the first {INCIDENT_LINES_MAX} lines are shown.)")
+        if any_cut:
+            out.append("Some long lines were shortened (…).")
+    else:
+        out.append("No log lines are linked to it (they may have been cleaned up).")
+
+    report = row[7].splitlines()
+    if report:
+        out.append("")
+        out.append(f"Folded report ({len(report)} lines):")
+        out.extend(report[:REPORT_LINES_MAX])
+        if len(report) > REPORT_LINES_MAX:
+            out.append(f"(… {len(report) - REPORT_LINES_MAX} more report lines not shown.)")
+    return "\n".join(out)
+
+
 # --- the tool --------------------------------------------------------------
 
 
@@ -424,7 +500,15 @@ def query_logs(
     text: str = "",
     lines: bool = False,
     limit: int = DEFAULT_LIMIT,
+    incident: int | None = None,
 ) -> str:
+    if incident is not None:
+        if kind.strip() or severity.strip() or text.strip() or lines or service.strip():
+            raise BadQuery(
+                "incident shows one incident in full; it can't be combined with service, "
+                "kind, severity, text or lines. Drop incident to search."
+            )
+        return show_incident(conn, incident, now)
     kind = kind.strip().lower()
     if kind and kind not in KINDS:
         raise BadQuery(f'Unknown kind "{kind}". Use one of: {", ".join(KINDS)}.')
