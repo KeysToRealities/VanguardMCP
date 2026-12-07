@@ -286,12 +286,3 @@ CI runs both suites on every pull request, and `main` only accepts pull
 requests whose `go` and `python` checks pass. The Python tests build their
 databases from `mcp_server/tests/schema.sql`, which a Go test generates from
 the collector and fails if the two drift apart.
-
-The tests cover each acceptance criterion that doesn't need a live journal:
-required fields (SCRUM-9), searches answered from indexes (SCRUM-10),
-retention cleanup (SCRUM-12), reads during a large cleanup (SCRUM-13) and
-journal field parsing (SCRUM-15) from Sprint 1; kernel message tagging,
-failure pattern recognition and re-tagging, and corrupted-cursor detection
-from Sprint 2; plus the schema migrations, batch/cursor saving and flag
-validation. Streaming from a live journal and running as a service
-(SCRUM-16) are checked by hand.
