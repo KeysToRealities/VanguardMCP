@@ -221,6 +221,198 @@ def format_incidents(incidents: list[Incident], total: int, start: datetime, now
     return "\n".join(lines)
 
 
+# --- log lines -------------------------------------------------------------
+
+# syslog priorities, as journald stores them: lower is more severe.
+SEVERITIES = {
+    "emerg": 0, "emergency": 0, "alert": 1, "crit": 2, "critical": 2,
+    "err": 3, "error": 3, "warning": 4, "warn": 4, "notice": 5, "info": 6, "debug": 7,
+}  # fmt: skip
+SEVERITY_NAMES = ("emerg", "alert", "crit", "error", "warning", "notice", "info", "debug")
+LINE_MAX = 300
+
+_COLUMNS = "id, time, severity, unit, message, incident_id"
+
+
+@dataclass
+class Line:
+    id: int
+    time: datetime
+    severity: int
+    unit: str
+    message: str
+    incident_id: int
+
+
+def parse_severity(value: str) -> int:
+    value = value.strip().lower()
+    if value.isdigit() and int(value) <= 7:
+        return int(value)
+    if value in SEVERITIES:
+        return SEVERITIES[value]
+    raise BadQuery(
+        f'Unknown severity "{value}". Use one of: {", ".join(SEVERITY_NAMES)} '
+        '(each includes everything more severe; "warning" also returns errors).'
+    )
+
+
+def fts_query(text: str) -> str:
+    """Words of text as an FTS5 query that matches lines containing all of them.
+
+    Each word is quoted, so punctuation and FTS5 operators (AND, OR, NEAR, -, *)
+    in what the agent typed are searched for as plain words, never parsed.
+    """
+    words = re.findall(r"\w+", text)
+    if not words:
+        raise BadQuery(f'"{text}" has no words to search for.')
+    return " ".join(f'"{w}"' for w in words)
+
+
+# How many full-text matches a search reads, newest first, before deciding the
+# other filters are too narrow for this plan (see _find_text_lines).
+FTS_SCAN = 20_000
+
+
+def _unit_filter(units: list[str], col: str = "unit") -> str:
+    return f" AND {col} IN ({','.join('?' * len(units))})" if units else ""
+
+
+def _to_lines(rows: list[tuple], limit: int) -> tuple[list[Line], bool]:
+    rows.sort(key=lambda r: (r[1], r[0]), reverse=True)  # newest first, id breaks ties
+    more = len(rows) > limit
+    return [Line(r[0], _from_micros(r[1]), r[2], r[3], r[4], r[5]) for r in rows[:limit]], more
+
+
+def _find_by_severity(
+    conn: sqlite3.Connection,
+    start: datetime,
+    end: datetime,
+    max_severity: int,
+    units: list[str],
+    match: str,
+    limit: int,
+) -> list[tuple]:
+    """One query per severity level, merged; optionally only lines matching match.
+
+    Like the collector's Store.Query: an equality on severity lets each query
+    read idx_logs_severity_time (or, for a service, idx_logs_unit_severity_time)
+    already in time order and stop after limit rows, where a single
+    "severity <= ?" query scans the whole window when matches are rare (about
+    2 s at a million rows). Severity is 0-7, so this is at most 8 small queries.
+    """
+    source = "logs INDEXED BY idx_logs_unit_severity_time" if units else "logs"
+    text = (
+        " AND EXISTS (SELECT 1 FROM logs_fts WHERE logs_fts MATCH ? AND logs_fts.rowid = logs.id)"
+        if match
+        else ""
+    )
+    sql = (
+        f"SELECT {_COLUMNS} FROM {source} WHERE severity = ? AND time >= ? AND time <= ?"
+        f"{_unit_filter(units)}{text} ORDER BY time DESC LIMIT ?"
+    )
+    rows: list[tuple] = []
+    for sev in range(min(max_severity, 7) + 1):
+        args = [sev, _micros(start), _micros(end), *units, *([match] if match else []), limit + 1]
+        rows += conn.execute(sql, args).fetchall()
+    return rows
+
+
+def _find_text_lines(
+    conn: sqlite3.Connection,
+    start: datetime,
+    end: datetime,
+    max_severity: int,
+    units: list[str],
+    match: str,
+    limit: int,
+) -> list[tuple]:
+    """Lines containing the words, newest first.
+
+    The full-text index hands out matches newest first by id (the collector
+    stores lines in time order), and each is joined to its row by primary
+    key and checked against the other filters. That stops as soon as limit
+    lines pass, so a common word costs well under a millisecond; filtering
+    by a set of all matching ids instead took 550 ms for "started" at a
+    million rows. It reads at most FTS_SCAN matches. If those run out before
+    limit lines pass while more matches exist, the other filters are narrow
+    (a rare severity, a quiet service, an old window), so walking their
+    indexes and checking each row's words is the fast way to finish.
+    """
+    cols = ", ".join(f"l.{c.strip()}" for c in _COLUMNS.split(","))
+    rows = conn.execute(
+        f"SELECT {cols} FROM (SELECT rowid AS r FROM logs_fts WHERE logs_fts MATCH ?"
+        f" ORDER BY rowid DESC LIMIT ?) f JOIN logs l ON l.id = f.r"
+        f" WHERE l.severity <= ? AND l.time >= ? AND l.time <= ?{_unit_filter(units, 'l.unit')}"
+        f" ORDER BY f.r DESC LIMIT ?",
+        [match, FTS_SCAN, max_severity, _micros(start), _micros(end), *units, limit + 1],
+    ).fetchall()
+    if len(rows) > limit:
+        return rows
+    capped = conn.execute(
+        "SELECT count(*) FROM (SELECT rowid FROM logs_fts WHERE logs_fts MATCH ? LIMIT ?)",
+        (match, FTS_SCAN + 1),
+    ).fetchone()[0]
+    if capped <= FTS_SCAN:
+        return rows  # every match was read: the answer is complete
+    return _find_by_severity(conn, start, end, max_severity, units, match, limit)
+
+
+def find_lines(
+    conn: sqlite3.Connection,
+    start: datetime,
+    end: datetime,
+    max_severity: int = 6,
+    service: str = "",
+    text: str = "",
+    limit: int = DEFAULT_LIMIT,
+) -> tuple[list[Line], bool]:
+    """Newest first, at most limit, and whether more matched."""
+    units = unit_names(service)
+    if text:
+        rows = _find_text_lines(conn, start, end, max_severity, units, fts_query(text), limit)
+    else:
+        rows = _find_by_severity(conn, start, end, max_severity, units, "", limit)
+    return _to_lines(rows, limit)
+
+
+def format_line(line: Line, now: datetime) -> tuple[str, bool]:
+    local = line.time.astimezone()
+    sev = SEVERITY_NAMES[line.severity] if 0 <= line.severity <= 7 else str(line.severity)
+    message, cut = _shorten(line.message, LINE_MAX)
+    unit = f"{line.unit}: " if line.unit else ""
+    incident = f"  [incident #{line.incident_id}]" if line.incident_id else ""
+    return f"{local:%b} {local.day} {local:%H:%M:%S} {sev:<7} {unit}{message}{incident}", cut
+
+
+def format_lines(lines: list[Line], more: bool, start: datetime, now: datetime, what: str) -> str:
+    n = len(lines)
+    head = f"{n} log line{'s' if n != 1 else ''} {what} since {describe_time(start, now)}"
+    head += ", newest first"
+    if more:
+        head += "; there are more (narrow the time, service or text, or raise limit)"
+    out = [head + "."]
+    any_cut = False
+    for line in lines:
+        text, cut = format_line(line, now)
+        out.append(text)
+        any_cut |= cut
+    if any_cut:
+        out.append("Some long lines were shortened (…).")
+    return "\n".join(out)
+
+
+def _describe_filters(severity: int, service: str, text: str) -> str:
+    parts = [f"at {SEVERITY_NAMES[severity]} or worse" if severity < 7 else "of any severity"]
+    if service.strip():
+        parts.append(f"from {service.strip()}")
+    if text.strip():
+        parts.append(f'containing "{text.strip()}"')
+    return " ".join(parts)
+
+
+# --- the tool --------------------------------------------------------------
+
+
 def query_logs(
     conn: sqlite3.Connection,
     now: datetime,
@@ -228,6 +420,9 @@ def query_logs(
     until: str = "",
     service: str = "",
     kind: str = "",
+    severity: str = "",
+    text: str = "",
+    lines: bool = False,
     limit: int = DEFAULT_LIMIT,
 ) -> str:
     kind = kind.strip().lower()
@@ -235,15 +430,44 @@ def query_logs(
         raise BadQuery(f'Unknown kind "{kind}". Use one of: {", ".join(KINDS)}.')
     if not 1 <= limit <= MAX_LIMIT:
         raise BadQuery(f"limit must be between 1 and {MAX_LIMIT}.")
+    # Asking for a severity or words means the agent wants log lines.
+    lines = lines or bool(severity.strip()) or bool(text.strip())
+    if kind and lines:
+        raise BadQuery(
+            "kind filters incidents; it can't be combined with lines, severity or text. "
+            "Drop kind to search log lines, or drop the others to list incidents."
+        )
+    max_sev = parse_severity(severity) if severity.strip() else SEVERITIES["info"]
+    if text.strip():
+        fts_query(text)  # reject a search with no words before querying
     start, end = window(since, until, now)
 
+    if lines:
+        found, more = find_lines(conn, start, end, max_sev, service, text, limit)
+        what = _describe_filters(max_sev, service, text)
+        if not found:
+            return f"No log lines {what} since {describe_time(start, now)}."
+        return format_lines(found, more, start, now, what)
+
     incidents, total = find_incidents(conn, start, end, service, kind, limit)
-    if total == 0:
-        what = f"{kind} incidents" if kind else "incidents"
-        where = f" for {service.strip()}" if service.strip() else ""
+    if total:
+        return format_incidents(incidents, total, start, now)
+
+    what = f"{kind} incidents" if kind else "incidents"
+    where = f" for {service.strip()}" if service.strip() else ""
+    none = (
+        f"No {what}{where} since {describe_time(start, now)}: nothing was killed, "
+        "crashed or failed in that window."
+    )
+    if kind:
+        return none + ' Try a longer window (since="7d").'
+    # No failures recorded: the warnings and errors are the next best evidence.
+    warn = SEVERITIES["warning"]
+    found, more = find_lines(conn, start, end, warn, service, "", limit)
+    if not found:
         return (
-            f"No {what}{where} since {describe_time(start, now)}. Nothing was killed, "
-            'crashed or failed in that window. Try a longer window (since="7d"); if '
-            "the problem is a wrong result rather than a crash, read the code."
+            none + " There are no warnings or errors either. If the problem is a wrong "
+            "result rather than a crash, read the code."
         )
-    return format_incidents(incidents, total, start, now)
+    what = _describe_filters(warn, service, "")
+    return none + "\n\n" + format_lines(found, more, start, now, what)

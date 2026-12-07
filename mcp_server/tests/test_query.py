@@ -37,8 +37,8 @@ def at(minutes_ago, base):
     return {**base, "at": NOW - timedelta(minutes=minutes_ago)}
 
 
-def run(make_db, incidents, **kwargs):
-    conn = db.connect(make_db(incidents=incidents))
+def run(make_db, incidents, logs=(), **kwargs):
+    conn = db.connect(make_db(incidents=incidents, logs=list(logs)))
     try:
         return query.query_logs(conn, NOW, **kwargs)
     finally:
@@ -157,4 +157,108 @@ def test_long_summary_is_shortened_with_a_note(make_db):
 def test_nothing_found_says_what_was_searched(make_db):
     out = run(make_db, [at(5, GDM)], service="worker", kind="oom_kill")
     assert out.startswith("No oom_kill incidents for worker since")
-    assert "read the code" in out
+    assert 'since="7d"' in out
+
+
+# --- log lines -------------------------------------------------------------
+
+
+def log(minutes_ago, message, severity=6, unit="", **extra):
+    return {"at": NOW - timedelta(minutes=minutes_ago), "message": message,
+            "severity": severity, "unit": unit, **extra}  # fmt: skip
+
+
+PORT = log(10, "Error: listen EADDRINUSE: address already in use :::3000", 3, "web.service")
+LOGS = [
+    log(30, "Started web.service - Web app.", 6, "web.service"),
+    PORT,
+    log(9, "web.service: Main process exited, code=exited, status=1/FAILURE", 3, "web.service"),
+    log(8, "Low disk space on /home", 4, "udisks2.service"),
+    log(7, "debug chatter", 7, "web.service"),
+    log(5, "wlp5s0: associated", 6, "", source="kernel"),
+]
+
+
+def test_lines_at_info_by_default_newest_first(make_db):
+    out = run(make_db, [], LOGS, lines=True)
+    assert out.startswith("5 log lines at info or worse since")
+    body = out.splitlines()[1:]
+    assert "wlp5s0: associated" in body[0] and "Started web.service" in body[-1]
+    assert "debug chatter" not in out
+
+
+def test_severity_includes_everything_worse(make_db):
+    out = run(make_db, [], LOGS, severity="warning")
+    assert "3 log lines at warning or worse" in out
+    assert "Low disk space" in out and "EADDRINUSE" in out and "Started" not in out
+    assert " error   web.service: Error: listen EADDRINUSE" in out
+
+
+def test_severity_accepts_names_and_numbers(make_db):
+    assert run(make_db, [], LOGS, severity="err") == run(make_db, [], LOGS, severity="3")
+
+
+def test_unknown_severity_lists_the_levels(make_db):
+    with pytest.raises(query.BadQuery, match="error, warning, notice, info"):
+        run(make_db, [], LOGS, severity="loud")
+
+
+def test_text_search_needs_every_word(make_db):
+    out = run(make_db, [], LOGS, text="address in use")
+    assert out.startswith('1 log line at info or worse containing "address in use"')
+    assert "EADDRINUSE" in out
+    assert "No log lines" in run(make_db, [], LOGS, text="address banana")
+
+
+def test_text_with_fts_syntax_is_searched_literally(make_db):
+    # Unquoted, these would be FTS5 operators or a syntax error.
+    out = run(make_db, [], LOGS, text='EADDRINUSE: "address" AND (use* OR -x')
+    assert "No log lines" in out or "EADDRINUSE" in out
+
+
+def test_text_without_words_is_explained(make_db):
+    with pytest.raises(query.BadQuery, match="no words"):
+        run(make_db, [], LOGS, text=" :: ")
+
+
+def test_service_filter_on_lines(make_db):
+    out = run(make_db, [], LOGS, lines=True, service="udisks2")
+    assert out.startswith("1 log line at info or worse from udisks2")
+
+
+def test_lines_show_their_incident(make_db):
+    out = run(make_db, [], [{**PORT, "incident": 7}], lines=True)
+    assert "[incident #7]" in out
+
+
+def test_line_limit_says_there_are_more(make_db):
+    many = [log(m, f"tick {m}") for m in range(1, 41)]
+    out = run(make_db, [], many, lines=True, limit=10)
+    assert out.startswith("10 log lines") and "there are more" in out
+    assert "tick 1\n" in out + "\n" and "tick 11" not in out
+
+
+def test_kind_with_lines_is_explained(make_db):
+    with pytest.raises(query.BadQuery, match="kind filters incidents"):
+        run(make_db, [], LOGS, kind="oom_kill", text="memory")
+
+
+def test_no_incidents_falls_back_to_warnings_and_errors(make_db):
+    out = run(make_db, [], LOGS)
+    assert out.startswith("No incidents since")
+    assert "3 log lines at warning or worse" in out and "EADDRINUSE" in out
+
+
+def test_no_incidents_and_no_warnings_points_to_the_code(make_db):
+    out = run(make_db, [], [log(5, "all quiet")])
+    assert "no warnings or errors either" in out and "read the code" in out
+
+
+def test_narrow_filter_with_common_word_falls_back_and_stays_complete(make_db, monkeypatch):
+    # With a scan of 3, the 30 newer "tick" lines use it up before the one
+    # error line is reached; the fallback must still find it.
+    monkeypatch.setattr(query, "FTS_SCAN", 3)
+    logs = [log(100, "tick failed badly", 3)] + [log(m, f"tick {m}") for m in range(1, 31)]
+    out = run(make_db, [], logs, text="tick", severity="error", since="1d")
+    assert out.startswith('1 log line at error or worse containing "tick"')
+    assert "tick failed badly" in out
