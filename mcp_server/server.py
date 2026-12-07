@@ -70,9 +70,6 @@ def _answer(body: Callable[[sqlite3.Connection, datetime], str]) -> str:
     return "\n".join([*warnings, text])
 
 
-NOT_YET = "This tool is being built (Sprint 3); it can't return log data yet."
-
-
 @server.tool(annotations=READ_ONLY)
 def query_logs(
     since: str = "24h",
@@ -122,16 +119,20 @@ def query_logs(
 
 
 @server.tool(annotations=READ_ONLY)
-def tail_logs(count: int = 50, service: str = "") -> str:
-    """Show the newest log entries, oldest to newest.
+def tail_logs(count: int = query.DEFAULT_TAIL, service: str = "", severity: str = "") -> str:
+    """Show the newest log lines, oldest to newest, like tail -f.
 
-    Use it to see what a service is doing right now, or right after a restart.
+    Use it to see what a service is doing right now, or right after a
+    restart or a deploy. Any failures (OOM kills, crashes, failed services)
+    in the same span are listed first.
 
     Args:
-        count: How many of the newest lines (up to 500).
-        service: Only this systemd unit, e.g. "myapp.service".
+        count: How many of the newest lines (1-500).
+        service: Only this systemd unit, e.g. "myapp.service" or "myapp".
+        severity: Only lines at this level or worse: error, warning, notice,
+            info (default) or debug.
     """
-    return _answer(lambda conn, now: NOT_YET)
+    return _answer(lambda conn, now: query.tail_logs(conn, now, count, service, severity))
 
 
 def main() -> None:
