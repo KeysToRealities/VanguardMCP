@@ -174,3 +174,19 @@ What changed. The database, binary and `.venv/` never appear here.
 git add -A && git commit -m "describe the change" && git push
 ```
 Commit everything and send it to GitHub.
+
+## MCP server (Sprint 3)
+
+```bash
+# One-time setup: Python environment for the server
+cd ~/VanguardMCP && python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+
+# Register it with Claude Code (all projects); then `claude mcp list` shows "vanguard"
+claude mcp add vanguard -s user -- ~/VanguardMCP/.venv/bin/python ~/VanguardMCP/mcp_server/server.py
+
+# Use a different database file (default: ~/.local/state/vanguard/sentinel.db)
+claude mcp add vanguard -s user -e VANGUARD_DB=/var/lib/vanguard/sentinel.db -- ~/VanguardMCP/.venv/bin/python ~/VanguardMCP/mcp_server/server.py
+
+# Tests and lint
+.venv/bin/python -m pytest -q mcp_server && .venv/bin/ruff check mcp_server
+```

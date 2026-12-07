@@ -1,0 +1,4 @@
+# Test and lint tools for the MCP server; CI installs these.
+-r requirements.txt
+pytest==9.2.0
+ruff==0.17.6

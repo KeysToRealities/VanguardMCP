@@ -1,0 +1,6 @@
+# Lint settings for the Python MCP server (mcp_server/).
+target-version = "py312"
+line-length = 100
+
+[lint]
+select = ["E", "F", "W", "I", "UP", "B"]
