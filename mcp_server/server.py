@@ -79,25 +79,39 @@ def query_logs(
     until: str = "",
     service: str = "",
     kind: str = "",
+    severity: str = "",
+    text: str = "",
+    lines: bool = False,
     limit: int = query.DEFAULT_LIMIT,
 ) -> str:
     """Find out why a program crashed, was killed, or won't start.
 
-    Returns incidents, newest first: out-of-memory kills, segfaults, core
-    dumps and failed systemd services, each with a one-line summary of what
-    happened (e.g. the memory limit it hit, its exit status, its last output).
-    Repeats of the same failure are grouped.
+    By default returns incidents, newest first: out-of-memory kills,
+    segfaults, core dumps and failed systemd services, each with a one-line
+    summary of what happened (the memory limit it hit, its exit status, its
+    last output). Repeats of the same failure are grouped. When there are no
+    incidents, it returns the recent warnings and errors instead.
+
+    Set lines=True, severity or text to search the raw log lines instead, e.g.
+    text="address already in use" or severity="error" for one service.
 
     Args:
         since: How far back to look: "30m", "6h", "2d", "1w", or a local time
             such as "2026-12-07 14:00".
         until: End of the window, in the same forms; empty means now.
         service: Only this systemd unit, e.g. "myapp.service" or "myapp".
-        kind: Only one kind: oom_kill, segfault, core_dump or service_failed.
-        limit: Maximum incidents to return (1-200).
+        kind: Incidents of one kind only: oom_kill, segfault, core_dump or
+            service_failed.
+        severity: Log lines at this level or worse: error, warning, notice,
+            info (default) or debug.
+        text: Log lines containing all of these words.
+        lines: Return log lines instead of incidents.
+        limit: Maximum incidents or lines to return (1-200).
     """
     return _answer(
-        lambda conn, now: query.query_logs(conn, now, since, until, service, kind, limit)
+        lambda conn, now: query.query_logs(
+            conn, now, since, until, service, kind, severity, text, lines, limit
+        )
     )
 
 

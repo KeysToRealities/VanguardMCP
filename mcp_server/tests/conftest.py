@@ -1,11 +1,8 @@
-"""A temporary database shaped like the collector's (schema version 3).
-
-The Go collector owns the real schema (collector/internal/store); this copies
-only what the server reads, so the Python tests run without Go.
-"""
+"""Temporary databases with the collector's exact schema, built from schema.sql."""
 
 from __future__ import annotations
 
+import itertools
 import json
 import sqlite3
 from collections.abc import Callable
@@ -16,25 +13,9 @@ import pytest
 
 NOW = datetime(2026, 12, 7, 14, 0, tzinfo=UTC)
 
-SCHEMA = """
-CREATE TABLE logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    time INTEGER NOT NULL, severity INTEGER NOT NULL, source TEXT NOT NULL,
-    unit TEXT NOT NULL DEFAULT '', message TEXT NOT NULL,
-    pattern TEXT NOT NULL DEFAULT '', details TEXT NOT NULL DEFAULT '',
-    incident_id INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE collector_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE incidents (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    start_time INTEGER NOT NULL, end_time INTEGER NOT NULL,
-    kind TEXT NOT NULL, unit TEXT NOT NULL DEFAULT '',
-    summary TEXT NOT NULL, details TEXT NOT NULL DEFAULT '', report TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX idx_incidents_time ON incidents(start_time);
-CREATE INDEX idx_incidents_kind_time ON incidents(kind, start_time);
-CREATE INDEX idx_incidents_unit_time ON incidents(unit, start_time);
-"""
+# The collector's real schema, generated from Go by
+# collector/internal/store/schema_file_test.go (which fails if it drifts).
+SCHEMA = (Path(__file__).parent / "schema.sql").read_text()
 
 
 def micros(t: datetime | None) -> str:
@@ -43,12 +24,17 @@ def micros(t: datetime | None) -> str:
 
 @pytest.fixture
 def make_db(tmp_path: Path) -> Callable[..., Path]:
-    """make_db(version=3, state={key: datetime|None|str}, incidents=[{...}]) -> path."""
+    """make_db(version=3, state={key: time}, incidents=[{...}], logs=[{...}]) -> path."""
+
+    made = itertools.count(1)
 
     def make(
-        version: int = 3, state: dict | None = None, incidents: list[dict] | None = None
+        version: int = 3,
+        state: dict | None = None,
+        incidents: list[dict] | None = None,
+        logs: list[dict] | None = None,
     ) -> Path:
-        path = tmp_path / "sentinel.db"
+        path = tmp_path / f"sentinel-{next(made)}.db"
         conn = sqlite3.connect(path)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
@@ -68,6 +54,19 @@ def make_db(tmp_path: Path) -> Callable[..., Path]:
                     inc.get("unit", ""),
                     inc["summary"],
                     json.dumps(inc["details"]) if inc.get("details") else "",
+                ),
+            )
+        for line in logs or []:
+            conn.execute(
+                "INSERT INTO logs (time, severity, source, unit, message, incident_id)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    micros(line["at"]),
+                    line.get("severity", 6),
+                    line.get("source", "journald"),
+                    line.get("unit", ""),
+                    line["message"],
+                    line.get("incident", 0),
                 ),
             )
         conn.commit()
