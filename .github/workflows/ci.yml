@@ -30,3 +30,19 @@ jobs:
           working-directory: collector
       - name: Scan dependencies for known vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check mcp_server
+      - run: ruff format --check mcp_server
+      # Includes the read-only test and the protocol tests, which start the
+      # server over stdio the way Claude Code does.
+      - run: python -m pytest -q mcp_server

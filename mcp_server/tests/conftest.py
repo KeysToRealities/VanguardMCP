@@ -1,0 +1,51 @@
+"""A temporary database shaped like the collector's (schema version 3).
+
+The Go collector owns the real schema (collector/internal/store); this copies
+only what the server reads, so the Python tests run without Go.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+NOW = datetime(2026, 12, 7, 14, 0, tzinfo=UTC)
+
+SCHEMA = """
+CREATE TABLE logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    time INTEGER NOT NULL, severity INTEGER NOT NULL, source TEXT NOT NULL,
+    unit TEXT NOT NULL DEFAULT '', message TEXT NOT NULL,
+    pattern TEXT NOT NULL DEFAULT '', details TEXT NOT NULL DEFAULT '',
+    incident_id INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE collector_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"""
+
+
+def micros(t: datetime | None) -> str:
+    return "" if t is None else str(int(t.timestamp() * 1_000_000))
+
+
+@pytest.fixture
+def make_db(tmp_path: Path) -> Callable[..., Path]:
+    """make_db(version=3, state={key: datetime|None|str}) -> path."""
+
+    def make(version: int = 3, state: dict | None = None) -> Path:
+        path = tmp_path / "sentinel.db"
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(SCHEMA)
+        conn.execute(f"PRAGMA user_version = {version}")
+        for key, value in (state or {}).items():
+            v = value if isinstance(value, str) else micros(value)
+            conn.execute("INSERT INTO collector_state VALUES (?, ?)", (key, v))
+        conn.commit()
+        conn.close()
+        return path
+
+    return make
