@@ -33,6 +33,7 @@ def make_db(tmp_path: Path) -> Callable[..., Path]:
         state: dict | None = None,
         incidents: list[dict] | None = None,
         logs: list[dict] | None = None,
+        boots: list[dict] | None = None,
     ) -> Path:
         path = tmp_path / f"sentinel-{next(made)}.db"
         conn = sqlite3.connect(path)
@@ -69,6 +70,11 @@ def make_db(tmp_path: Path) -> Callable[..., Path]:
                     line["message"],
                     line.get("incident", 0),
                 ),
+            )
+        for b in boots or []:
+            conn.execute(
+                "INSERT INTO boots (boot_id, first_time, last_time, state) VALUES (?, ?, ?, ?)",
+                (b["id"], micros(b["first"]), micros(b["last"]), b.get("state", "")),
             )
         conn.commit()
         conn.close()

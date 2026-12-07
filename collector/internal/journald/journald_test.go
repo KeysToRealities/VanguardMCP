@@ -219,3 +219,77 @@ func TestStreamJournalctlArgs(t *testing.T) {
 		})
 	}
 }
+
+func TestParseBoots(t *testing.T) {
+	// Captured from journalctl --list-boots -o json on the dev laptop (shortened).
+	out := []byte(`[{"index":0,"boot_id":"c3","first_entry":1796600000000000,"last_entry":1796656000000000},` +
+		`{"index":-1,"boot_id":"b2","first_entry":1796520000000000,"last_entry":1796594305000000}]`)
+	boots, err := parseBoots(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(boots) != 2 || boots[0].ID != "b2" || boots[1].ID != "c3" {
+		t.Fatalf("boots = %+v, want b2 then c3 (oldest first, running last)", boots)
+	}
+	if !boots[0].Last.Equal(time.UnixMicro(1796594305000000)) {
+		t.Errorf("b2 last = %v", boots[0].Last)
+	}
+}
+
+func TestNormalizeKeepsBootID(t *testing.T) {
+	var raw rawEntry
+	line := `{"__CURSOR":"c1","__REALTIME_TIMESTAMP":"1760000000123456","MESSAGE":"hi",` +
+		`"_BOOT_ID":"a30f4d82cc724415b82e9b6eabfe8dc3"}`
+	if err := json.Unmarshal([]byte(line), &raw); err != nil {
+		t.Fatal(err)
+	}
+	e, ok := normalize(raw)
+	if !ok || e.BootID != "a30f4d82cc724415b82e9b6eabfe8dc3" {
+		t.Errorf("BootID = %q (ok %v)", e.BootID, ok)
+	}
+}
+
+// scriptJournalctl points journalctlPath at a shell script body for one test.
+func scriptJournalctl(t *testing.T, body string) {
+	t.Helper()
+	script := filepath.Join(t.TempDir(), "journalctl")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := journalctlPath
+	journalctlPath = script
+	t.Cleanup(func() { journalctlPath = old })
+}
+
+func TestBootEndingReadsTheBootsLastLines(t *testing.T) {
+	// The end of boot -1 on the dev laptop, as journalctl -b ID -n N -o json gives it.
+	scriptJournalctl(t, `[ "$1 $2 $3 $4" = "-b b1 -n 20" ] || { echo "bad args: $*" >&2; exit 2; }
+cat <<'JSON'
+{"__REALTIME_TIMESTAMP":"1796520095476000","PRIORITY":"6","SYSLOG_IDENTIFIER":"systemd","_SYSTEMD_UNIT":"init.scope","MESSAGE":"Reached target reboot.target - System Reboot.","_BOOT_ID":"b1"}
+not json
+{"__REALTIME_TIMESTAMP":"1796520095479208","PRIORITY":"6","SYSLOG_IDENTIFIER":"systemd-journald","_SYSTEMD_UNIT":"systemd-journald.service","MESSAGE":"Journal stopped","_BOOT_ID":"b1"}
+JSON`)
+	got, err := BootEnding(context.Background(), "b1", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[1].Message != "systemd-journald: Journal stopped" || got[0].Unit != "init.scope" {
+		t.Fatalf("BootEnding = %+v", got)
+	}
+}
+
+func TestBootEndingOfAVacuumedBoot(t *testing.T) {
+	// journalctl's real message for a boot it no longer has.
+	scriptJournalctl(t, `echo "No journal boot entry found for the specified boot ($2+0)." >&2; exit 1`)
+	if _, err := BootEnding(context.Background(), "gone", 20); !errors.Is(err, ErrBootGone) {
+		t.Fatalf("err = %v, want ErrBootGone", err)
+	}
+}
+
+func TestBootEndingOtherFailureIsAnError(t *testing.T) {
+	scriptJournalctl(t, `echo "Failed to open journal: Permission denied" >&2; exit 1`)
+	_, err := BootEnding(context.Background(), "b1", 20)
+	if err == nil || errors.Is(err, ErrBootGone) || !strings.Contains(err.Error(), "Permission denied") {
+		t.Fatalf("err = %v, want a retryable error naming the cause", err)
+	}
+}

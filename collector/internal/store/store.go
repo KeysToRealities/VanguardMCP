@@ -31,6 +31,7 @@ type LogEntry struct {
 	Message  string
 	Pattern  string
 	Details  map[string]string
+	BootID   string // journald's _BOOT_ID; '' when written without one
 	// IncidentID links the row to the incident it's part of (0 if none).
 	IncidentID int64
 }
@@ -49,7 +50,8 @@ CREATE TABLE IF NOT EXISTS logs (
 	message  TEXT NOT NULL,
 	pattern  TEXT NOT NULL DEFAULT '', -- recognized failure, '' if none
 	details  TEXT NOT NULL DEFAULT '', -- JSON object of extracted fields, '' if none
-	incident_id INTEGER NOT NULL DEFAULT 0 -- incidents.id, 0 if none
+	incident_id INTEGER NOT NULL DEFAULT 0, -- incidents.id, 0 if none
+	boot_id  TEXT NOT NULL DEFAULT '' -- journald _BOOT_ID; 'unknown' if it couldn't be matched
 );
 CREATE INDEX IF NOT EXISTS idx_logs_time ON logs(time);
 CREATE INDEX IF NOT EXISTS idx_logs_severity_time ON logs(severity, time);
@@ -69,7 +71,7 @@ CREATE TRIGGER IF NOT EXISTS logs_ad AFTER DELETE ON logs BEGIN
 END;
 ` + updateTrigger + `
 
-` + incidentsSchema + `
+` + incidentsSchema + bootsSchema + `
 -- Small key/value table for collector bookkeeping: the journald resume
 -- cursor, the version of the pattern rules rows were tagged with, and how
 -- far incident linking has got.
@@ -89,7 +91,7 @@ END;`
 
 // schemaVersion is stored in PRAGMA user_version once every migration up to
 // it has run.
-const schemaVersion = 3
+const schemaVersion = 4
 
 // Open creates (or reuses) the SQLite file at path with WAL journaling and
 // applies the schema. The connection pool is capped at 1: SQLite allows only
@@ -172,6 +174,15 @@ func migrate(db *sql.DB) error {
 		return err
 	}
 
+	// v4: boot tracking. The boots table is in the schema; rows gain their
+	// boot, filled in for older rows by BackfillBoots.
+	if err := addColumn(db, "boot_id", `TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_logs_boot_time ON logs(boot_id, time)`); err != nil {
+		return err
+	}
+
 	_, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion))
 	return err
 }
@@ -208,8 +219,8 @@ func (s *Store) InsertBatch(entries []LogEntry, stateKey, stateValue string) err
 	defer func() { _ = tx.Rollback() }() // no-op once committed
 
 	stmt, err := tx.Prepare(
-		`INSERT INTO logs (time, severity, source, unit, message, pattern, details)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO logs (time, severity, source, unit, message, pattern, details, boot_id)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 	)
 	if err != nil {
 		return err
@@ -221,9 +232,12 @@ func (s *Store) InsertBatch(entries []LogEntry, stateKey, stateValue string) err
 		if err != nil {
 			return err
 		}
-		if _, err := stmt.Exec(e.Time.UnixMicro(), e.Severity, e.Source, e.Unit, e.Message, e.Pattern, details); err != nil {
+		if _, err := stmt.Exec(e.Time.UnixMicro(), e.Severity, e.Source, e.Unit, e.Message, e.Pattern, details, e.BootID); err != nil {
 			return err
 		}
+	}
+	if err := trackBoots(tx, entries); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(setStateSQL, stateKey, stateValue); err != nil {
 		return err
@@ -468,8 +482,11 @@ func (s *Store) DeleteOlderThan(cutoff time.Time, batchSize int) (int64, error) 
 		}
 		total += n
 		if n < int64(batchSize) {
-			// Incidents are few, so one statement is enough.
-			_, err := s.db.Exec(`DELETE FROM incidents WHERE end_time < ?`, cutoff.UnixMicro())
+			// Incidents and boots are few, so one statement each is enough.
+			if _, err := s.db.Exec(`DELETE FROM incidents WHERE end_time < ?`, cutoff.UnixMicro()); err != nil {
+				return total, err
+			}
+			_, err := s.db.Exec(`DELETE FROM boots WHERE last_time < ?`, cutoff.UnixMicro())
 			return total, err
 		}
 	}

@@ -1,6 +1,7 @@
 """query_logs against a temporary database, using real incident text from the
 collector's Sprint 2 demo failures and this laptop's own failed services."""
 
+import sqlite3
 from datetime import datetime, timedelta
 
 import pytest
@@ -81,8 +82,8 @@ def test_unreadable_time_explains_the_forms(bad):
         query.parse_time(bad, NOW)
 
 
-def test_boot_is_explained_until_boot_tracking_exists():
-    with pytest.raises(query.BadQuery, match="boot tracking"):
+def test_boot_needs_a_database_to_look_it_up():
+    with pytest.raises(query.BadQuery, match='"boot" for since the last restart'):
         query.parse_time("boot", NOW)
 
 
@@ -315,3 +316,68 @@ def test_incident_with_search_filters_is_explained(make_db):
 
 def test_incident_list_points_to_drill_down(make_db):
     assert "query_logs(incident=<number>)" in run(make_db, [at(5, GDM)])
+
+
+# --- boots -----------------------------------------------------------------
+
+BOOTS = [
+    {"id": "b1", "first": NOW - timedelta(days=2), "last": NOW - timedelta(hours=30)},
+    {"id": "b2", "first": NOW - timedelta(hours=3), "last": NOW},
+]
+UNCLEAN = {
+    "kind": "unclean_shutdown",
+    "summary": (
+        "The machine went down without a clean shutdown; the next boot started 4.0 h later. "
+        "Likely a kernel panic, a freeze, power loss, or a dead battery after suspend."
+    ),
+    "details": {"boot_id": "b1", "down_for": "4.0 h"},
+}
+
+
+def run_boot(make_db, incidents=(), logs=(), boots=BOOTS, **kwargs):
+    conn = db.connect(make_db(incidents=list(incidents), logs=list(logs), boots=boots))
+    try:
+        return query.query_logs(conn, NOW, **kwargs)
+    finally:
+        conn.close()
+
+
+def test_since_boot_starts_at_the_running_boot(make_db):
+    out = run_boot(make_db, [at(60 * 5, OOM), at(60 * 2, GDM)], since="boot")
+    assert out.startswith("1 incident since") and "gdm.service" in out and "worker" not in out
+
+
+def test_since_boot_for_lines(make_db):
+    logs = [log(60 * 4, "before the boot"), log(60, "after the boot")]
+    out = run_boot(make_db, logs=logs, since="boot", lines=True)
+    assert "after the boot" in out and "before the boot" not in out
+
+
+def test_since_boot_with_no_boot_recorded(make_db):
+    with pytest.raises(query.BadQuery, match="No boot is recorded"):
+        run_boot(make_db, boots=[], since="boot")
+
+
+def test_since_boot_on_an_older_collector(make_db):
+    path = make_db()
+    raw = sqlite3.connect(path)
+    raw.execute("DROP TABLE boots")
+    raw.commit()
+    raw.close()
+    conn = db.connect(path)
+    with pytest.raises(query.BadQuery, match="schema version 4"):
+        query.query_logs(conn, NOW, since="boot")
+    conn.close()
+
+
+def test_unclean_shutdowns_are_incidents_of_the_whole_machine(make_db):
+    out = run_boot(make_db, [{**UNCLEAN, "at": NOW - timedelta(hours=30)}], since="3d")
+    assert "Incident #1 · unclean_shutdown · whole machine" in out
+    assert "dead battery" in out and "down for" not in out  # already in the summary
+    assert "boot id b1" in out  # usable with journalctl -b
+    assert "whole machine" in run_boot(
+        make_db, [{**UNCLEAN, "at": NOW - timedelta(hours=30)}], incident=1
+    )
+    only = run_boot(make_db, [at(5, GDM), {**UNCLEAN, "at": NOW - timedelta(hours=30)}],
+                    since="3d", kind="unclean_shutdown")  # fmt: skip
+    assert "gdm" not in only and "unclean_shutdown" in only
