@@ -1,8 +1,11 @@
 package main
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
+
+	"vanguard/collector/internal/store"
 )
 
 func TestValidateFlags(t *testing.T) {
@@ -57,5 +60,49 @@ func TestKernelTracker(t *testing.T) {
 	k.see("kernel", t0.Add(time.Minute))
 	if !k.committed.Equal(t0) {
 		t.Fatalf("committed = %v with the batch still pending, want %v", k.committed, t0)
+	}
+}
+
+// The first start after upgrading has no saved last_kernel_at: it must come
+// from the stored rows, not start as "never".
+func TestLoadLastKernelSeedsFromRows(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	got, err := loadLastKernel(s)
+	if err != nil || !got.IsZero() {
+		t.Fatalf("empty db: got %v, %v; want zero time", got, err)
+	}
+
+	kernelAt := time.UnixMicro(1_760_000_000_000_000)
+	err = s.InsertBatch([]store.LogEntry{
+		{Time: kernelAt, Severity: 6, Source: "kernel", Message: "kernel: wlan up"},
+		{Time: kernelAt.Add(time.Hour), Severity: 6, Source: "journald", Message: "later service line"},
+	}, "journald_cursor", "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadLastKernel(s); err != nil || !got.Equal(kernelAt) {
+		t.Fatalf("no saved key: got %v, %v; want %v from the rows", got, err, kernelAt)
+	}
+
+	// Saved as "never" by a heartbeat before the fix: still seeded.
+	if err := s.WriteHeartbeat(kernelAt, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadLastKernel(s); err != nil || !got.Equal(kernelAt) {
+		t.Fatalf("saved as never: got %v, %v; want %v from the rows", got, err, kernelAt)
+	}
+
+	// Once a heartbeat has saved it, the saved value wins.
+	saved := kernelAt.Add(2 * time.Hour)
+	if err := s.WriteHeartbeat(saved, saved); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadLastKernel(s); err != nil || !got.Equal(saved) {
+		t.Fatalf("saved key: got %v, %v; want %v", got, err, saved)
 	}
 }

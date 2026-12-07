@@ -555,6 +555,18 @@ func (s *Store) WriteHeartbeat(now, lastKernel time.Time) error {
 	return tx.Commit()
 }
 
+// NewestKernelTime returns the time of the newest stored kernel row, or the
+// zero time if there is none. source has no index, so this scans the table:
+// it's for seeding LastKernelKey once, not for every heartbeat.
+func (s *Store) NewestKernelTime() (time.Time, error) {
+	var micros sql.NullInt64
+	err := s.db.QueryRow(`SELECT MAX(time) FROM logs WHERE source = 'kernel'`).Scan(&micros)
+	if err != nil || !micros.Valid {
+		return time.Time{}, err
+	}
+	return time.UnixMicro(micros.Int64), nil
+}
+
 // ReadTimeState returns a time saved by WriteHeartbeat, or the zero time when
 // the key is missing or empty.
 func (s *Store) ReadTimeState(key string) (time.Time, error) {
