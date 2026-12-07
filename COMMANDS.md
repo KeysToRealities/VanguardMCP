@@ -190,3 +190,12 @@ claude mcp add vanguard -s user -e VANGUARD_DB=/var/lib/vanguard/sentinel.db -- 
 # Tests and lint
 .venv/bin/python -m pytest -q mcp_server && .venv/bin/ruff check mcp_server
 ```
+
+## End-to-end demo
+
+```bash
+demo/ask.sh oom            # trigger an OOM kill, then ask Claude Code why (tools: query_logs, tail_logs only)
+demo/ask.sh port --watch   # any failure; --watch prints each tool call Claude makes
+demo/cleanup.sh            # afterwards: remove the demo entries
+```
+One Claude Code request per run.
