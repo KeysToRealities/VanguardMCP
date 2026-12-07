@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -491,4 +492,69 @@ func (s *Store) GetState(key string) (string, bool, error) {
 		return "", false, err
 	}
 	return value, true, nil
+}
+
+// Keys the heartbeat writes to collector_state, read by the MCP server.
+// Values are unix microseconds (like logs.time), or "" for "never".
+const (
+	HeartbeatKey   = "heartbeat_at"
+	NewestEntryKey = "newest_entry_at"
+	LastKernelKey  = "last_kernel_at"
+)
+
+// WriteHeartbeat records that the collector is alive at now, together with
+// the time of the newest stored row and of the newest stored kernel row
+// (lastKernel; zero if none yet). The three values are written in one
+// transaction so a reader never sees a mix of old and new ones.
+func (s *Store) WriteHeartbeat(now, lastKernel time.Time) error {
+	// Read before Begin: the pool has a single connection, so a query
+	// outside the transaction while it's open would wait forever.
+	newest, found, err := s.NewestTime()
+	if err != nil {
+		return fmt.Errorf("read newest entry: %w", err)
+	}
+	if !found {
+		newest = time.Time{}
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op once committed
+
+	for _, kv := range [...]struct {
+		key string
+		at  time.Time
+	}{
+		{HeartbeatKey, now},
+		{NewestEntryKey, newest},
+		{LastKernelKey, lastKernel},
+	} {
+		if _, err := tx.Exec(setStateSQL, kv.key, formatMicros(kv.at)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ReadTimeState returns a time saved by WriteHeartbeat, or the zero time when
+// the key is missing or empty.
+func (s *Store) ReadTimeState(key string) (time.Time, error) {
+	v, found, err := s.GetState(key)
+	if err != nil || !found || v == "" {
+		return time.Time{}, err
+	}
+	micros, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("parse %s=%q: %w", key, v, err)
+	}
+	return time.UnixMicro(micros), nil
+}
+
+func formatMicros(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return strconv.FormatInt(t.UnixMicro(), 10)
 }
