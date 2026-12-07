@@ -137,6 +137,20 @@ const (
 // room for a few slow or failed writes before a running collector looks down.
 const heartbeatInterval = 30 * time.Second
 
+// loadLastKernel returns the newest stored kernel entry's time, as saved by
+// the last heartbeat. When none is saved (the first start after upgrading to
+// a collector with heartbeats, which saved it as "never"), it is read from
+// the stored rows instead; otherwise the MCP server would warn that kernel
+// messages are missing until the next one arrives, which can take hours on a
+// quiet machine. The scan only repeats on starts while no kernel row exists.
+func loadLastKernel(s *store.Store) (time.Time, error) {
+	t, err := s.ReadTimeState(store.LastKernelKey)
+	if err != nil || !t.IsZero() {
+		return t, err
+	}
+	return s.NewestKernelTime()
+}
+
 // kernelTracker remembers the time of the newest kernel entry that has been
 // committed to the store. Entries count only once their batch is written: a
 // batch abandoned at shutdown is read again on the next start, so the
@@ -295,7 +309,7 @@ func writeJournaldBatches(ctx context.Context, s *store.Store, in <-chan journal
 	var seenBoots, lastJudged int
 
 	var kernel kernelTracker
-	if t, err := s.ReadTimeState(store.LastKernelKey); err != nil {
+	if t, err := loadLastKernel(s); err != nil {
 		log.Printf("heartbeat: can't read last kernel entry time, starting fresh: %v", err)
 	} else {
 		kernel.committed = t // so a restart doesn't reset it to "never"
